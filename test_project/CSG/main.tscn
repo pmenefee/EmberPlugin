@@ -1,7 +1,7 @@
 [gd_scene format=3 uid="uid://dd8geotqr77yu"]
 
 [ext_resource type="Script" uid="uid://dorosltxe38kj" path="res://CSG/camera_3d.gd" id="1_ud2ic"]
-[ext_resource type="Script" uid="uid://cn57pijkp7w5t" path="res://CSG/node_3d.gd" id="2_3ukyv"]
+[ext_resource type="Script" uid="uid://cn57pijkp7w5t" path="res://CSG/csg_terrain.gd" id="2_3ukyv"]
 [ext_resource type="PackedScene" uid="uid://b7ct61htaxcj4" path="res://player/Player.tscn" id="3_ud2ic"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0hpd5"]
