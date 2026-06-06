@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="WorldMetadataNode" inherits="Node" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+		Bridge node for world metadata persistence workflows.
+	</brief_description>
+	<description>
+		WorldMetadataNode exposes metadata persistence operations to Godot while delegating storage behavior to the world metadata service layer.
+		Use this node to configure database connection settings, inspect migration metadata, and create or load world metadata records.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="ping_metadata" qualifiers="const">
+			<return type="String" />
+			<description>
+				Smoke test method returning the metadata service status string.
+			</description>
+		</method>
+		<method name="create_world">
+			<return type="Dictionary" />
+			<param index="0" name="seed" type="int" />
+			<param index="1" name="width_chunks" type="int" />
+			<param index="2" name="height_chunks" type="int" />
+			<param index="3" name="depth_chunks" type="int" />
+			<description>
+				Creates a world metadata record and returns it as a dictionary.
+			</description>
+		</method>
+		<method name="get_bootstrap_schema_sql" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns the bootstrap SQL used for the initial Postgres schema setup.
+			</description>
+		</method>
+		<method name="get_known_migrations" qualifiers="const">
+			<return type="PackedStringArray" />
+			<description>
+				Returns known migration filenames tracked by the metadata service.
+			</description>
+		</method>
+		<method name="get_applied_migrations" qualifiers="const">
+			<return type="PackedStringArray" />
+			<description>
+				Returns migration filenames currently recorded in [code]schema_migrations[/code].
+			</description>
+		</method>
+		<method name="apply_migrations">
+			<return type="Dictionary" />
+			<description>
+				Applies pending known migrations and returns a result dictionary containing [code]success[/code], [code]applied[/code], and optional error data.
+			</description>
+		</method>
+		<method name="get_world" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="world_id" type="String" />
+			<description>
+				Looks up a world metadata record by world ID.
+			</description>
+		</method>
+		<method name="list_world_ids" qualifiers="const">
+			<return type="PackedStringArray" />
+			<description>
+				Lists all known world IDs currently tracked by the metadata service.
+			</description>
+		</method>
+		<method name="upsert_chunk">
+			<return type="Dictionary" />
+			<param index="0" name="world_id" type="String" />
+			<param index="1" name="cx" type="int" />
+			<param index="2" name="cy" type="int" />
+			<param index="3" name="cz" type="int" />
+			<param index="4" name="lod" type="int" />
+			<param index="5" name="density_data" type="PackedByteArray" />
+			<param index="6" name="material_data" type="PackedByteArray" />
+			<description>
+				Creates or updates a chunk record identified by world ID and chunk coordinates.
+			</description>
+		</method>
+		<method name="get_chunk" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="world_id" type="String" />
+			<param index="1" name="cx" type="int" />
+			<param index="2" name="cy" type="int" />
+			<param index="3" name="cz" type="int" />
+			<param index="4" name="lod" type="int" />
+			<description>
+				Returns the chunk record for a world/chunk key, or an empty dictionary when missing.
+			</description>
+		</method>
+		<method name="list_chunks_for_world" qualifiers="const">
+			<return type="Array" />
+			<param index="0" name="world_id" type="String" />
+			<description>
+				Lists all chunk records currently associated with a world ID.
+			</description>
+		</method>
+		<method name="get_pending_migrations" qualifiers="const">
+			<return type="PackedStringArray" />
+			<param index="0" name="applied_migrations" type="PackedStringArray" />
+			<description>
+				Computes known migrations that are not yet applied.
+			</description>
+		</method>
+		<method name="get_upsert_chunk_sql" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns parameterized SQL for chunk upsert behavior in Postgres.
+			</description>
+		</method>
+		<method name="is_postgres_runtime_enabled" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when the extension was built with libpq runtime support.
+			</description>
+		</method>
+		<method name="get_last_error" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns the last structured metadata service error dictionary.
+			</description>
+		</method>
+		<method name="upsert_player_profile">
+			<return type="Dictionary" />
+			<param index="0" name="player_name" type="String" />
+			<description>
+				Creates or updates a player profile record by player name.
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="db_postgres_connection_string" type="String" setter="set_postgres_connection_string" getter="get_postgres_connection_string" default="&quot;&quot;">
+			Connection string used by Postgres-backed metadata persistence workflows.
+		</member>
+	</members>
+</class>

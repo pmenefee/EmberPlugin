@@ -10,3 +10,12 @@
 9. Register your class inside "register_types.cpp"
 10. Use ADD_PROPERTY macro to expose properties to Godot engine.
 
+
+### Making a new method
+1. Add the method to the header file.
+2. Create bind_methods implementation.
+3. Add method to the declaration file.
+4. Bind the methods in bind_methods using ClassDB.
+5. register the method in register_type.cpp.
+6. run ```python setup.py``` #4 to compile.
+

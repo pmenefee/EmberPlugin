@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="Terrain" inherits="Node3D" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+		Custom 3D terrain preview node for Godot Engine.
+	</brief_description>
+	<description>
+		Terrain is a scene-addable 3D node that builds a simple preview mesh and debug overlays in the editor and at runtime.
+		It is intended as a starting point for terrain generation and deformation work.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="generate_terrain">
+			<return type="void" />
+			<description>
+				Placeholder hook for terrain generation logic.
+			</description>
+		</method>
+		<method name="generate_triangle">
+			<return type="ArrayMesh" />
+			<description>
+				Builds the current flat triangle preview mesh used by Terrain.
+				@return An ArrayMesh representing the preview terrain geometry.
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="debug_vertex_debug_label_size" type="int" setter="set_debug_vertex_debug_label_size" getter="get_debug_vertex_debug_label_size" default="18">
+			Font size used for the coordinate labels above each vertex.
+		</member>
+		<member name="debug_vertex_debug_line_height" type="float" setter="set_debug_vertex_debug_line_height" getter="get_debug_vertex_debug_line_height" default="0.25">
+			Height of the debug line drawn upward from each terrain vertex.
+		</member>
+		<member name="debug_show_debug_tools" type="bool" setter="set_debug_show_debug_tools" getter="get_debug_show_debug_tools" default="true">
+			Shows or hides the debug lines and coordinate labels as a single toggle.
+		</member>
+		<member name="material" type="StandardMaterial3D" setter="set_material" getter="get_material">
+			Material applied to the preview terrain mesh.
+		</member>
+	</members>
+</class>

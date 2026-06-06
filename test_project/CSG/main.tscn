@@ -1,0 +1,33 @@
+[gd_scene format=3 uid="uid://dd8geotqr77yu"]
+
+[ext_resource type="Script" uid="uid://dorosltxe38kj" path="res://CSG/camera_3d.gd" id="1_ud2ic"]
+[ext_resource type="Script" uid="uid://cn57pijkp7w5t" path="res://CSG/node_3d.gd" id="2_3ukyv"]
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0hpd5"]
+sky_horizon_color = Color(0.66224277, 0.6717428, 0.6867428, 1)
+ground_horizon_color = Color(0.66224277, 0.6717428, 0.6867428, 1)
+
+[sub_resource type="Sky" id="Sky_vj5j4"]
+sky_material = SubResource("ProceduralSkyMaterial_0hpd5")
+
+[sub_resource type="Environment" id="Environment_3ukyv"]
+background_mode = 2
+sky = SubResource("Sky_vj5j4")
+tonemap_mode = 2
+
+[node name="Main" type="Node3D" unique_id=1894929389]
+script = ExtResource("2_3ukyv")
+terrain_width = 5
+terrain_height = 5
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=286998056]
+transform = Transform3D(-0.8660254, -0.43301278, 0.25, 0, 0.49999997, 0.86602545, -0.50000006, 0.75, -0.43301266, 0, 0, 0)
+shadow_enabled = true
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=1914044423]
+environment = SubResource("Environment_3ukyv")
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=55627897]
+transform = Transform3D(1, 0, 0, 0, 0.83440566, 0.55115086, 0, -0.55115086, 0.83440566, 35.935562, 66.14212, 116.92253)
+current = true
+script = ExtResource("1_ud2ic")

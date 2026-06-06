@@ -1,6 +1,9 @@
 // Include your classes, that you want to expose to Godot
 
-#include "test.hpp"
+#include "Terrain.hpp"
+#include "Chunk.hpp"
+#include "godot/nodes/WorldGeneratorNode.hpp"
+#include "godot/nodes/WorldMetadataNode.hpp"
 #include <gdextension_interface.h>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/defs.hpp>
@@ -15,7 +18,10 @@ void initialize_gdextension_types(ModuleInitializationLevel p_level)
 	}
 
 	// Register your classes here, so they are available in the Godot editor and engine
-	GDREGISTER_CLASS(Test)
+	GDREGISTER_CLASS(Terrain)
+	GDREGISTER_CLASS(Chunk)
+	GDREGISTER_CLASS(ember::bridge::nodes::WorldMetadataNode)
+	GDREGISTER_CLASS(ember::bridge::nodes::WorldGeneratorNode)
 }
 
 void uninitialize_gdextension_types(ModuleInitializationLevel p_level) {

@@ -8,7 +8,7 @@ from methods import print_error
 def find_sources(dirs, exts):
     """
     Recursively searches the specified directories for .cpp files.
-    
+
     Args:
         dirs (list): List of directory paths to search.
         exts (list): List of file extensions that are acceptable and should contain C++ code.
@@ -37,11 +37,15 @@ customs = [os.path.abspath(path) for path in customs]
 # Define GDExtension-specific options
 opts = Variables(customs, ARGUMENTS)
 opts.Add('source_dirs', 'List of source directories (comma-separated)', 'src') # Directory for source files
-opts.Add('source_exts', 'List of source file extensions (comma-separated)', '.cpp,.c,.cc,.cxx') 
+opts.Add('source_exts', 'List of source file extensions (comma-separated)', '.cpp,.c,.cc,.cxx')
 opts.Add('include_dirs', 'List of include directories (comma-separated)', 'src') # Directory for headers - some might want to create a separate include directory
 opts.Add('doc_output_dir', 'Directory for documentation output', 'gen')
 opts.Add('precision', 'Floating-point precision (single or double)', 'single')  # Default to single
 opts.Add('bundle_id_prefix', 'Bundle identifier prefix (reverse-DNS format)', 'com.gdextension')  # Default prefix
+opts.Add('postgres_enabled', 'Enable libpq-backed postgres runtime (yes/no)', 'no')
+opts.Add('postgres_include_dirs', 'Additional include directories for libpq headers (comma-separated)', '')
+opts.Add('postgres_lib_dirs', 'Additional library directories for libpq (comma-separated)', '')
+opts.Add('postgres_libs', 'Postgres client libraries (comma-separated)', 'pq')
 opts.Add(EnumVariable(
     'threads',
     'Enable threads for web builds',
@@ -53,8 +57,8 @@ opts.Add(EnumVariable(
 # You can either specify "disabled_classes", OR
 # explicitly specify "enabled_classes" which disables all other classes.
 
-is_2d_profile_used = True
-is_3d_profile_used = False
+is_2d_profile_used = False
+is_3d_profile_used = True
 is_custom_profile_used = False
 if is_2d_profile_used:
     env["build_profile"] = "2d_build_profile.json"
@@ -69,6 +73,12 @@ opts.Update(env)
 # Generate help text for the options
 Help(opts.GenerateHelpText(env))
 
+# Capture EmberPlugin-specific postgres options before delegating to godot-cpp.
+postgres_enabled_opt = str(env.get('postgres_enabled', 'no')).strip().lower() in ('yes', 'true', '1')
+postgres_include_dirs_opt = [d for d in env.get('postgres_include_dirs', '').split(',') if d]
+postgres_lib_dirs_opt = [d for d in env.get('postgres_lib_dirs', '').split(',') if d]
+postgres_libs_opt = [lib for lib in env.get('postgres_libs', 'pq').split(',') if lib]
+
 # Check for godot-cpp submodule
 if not (os.path.isdir("godot-cpp") and os.listdir("godot-cpp")):
     print_error("""godot-cpp is not available within this folder, as Git submodules haven't been initialized.
@@ -76,6 +86,11 @@ Run the following command to download godot-cpp:
 
     git submodule update --init --recursive""")
     sys.exit(1)
+
+# Remove EmberPlugin-specific options before delegating to godot-cpp's SConstruct.
+# Otherwise, godot-cpp reports them as unknown variables.
+for key in ["postgres_enabled", "postgres_include_dirs", "postgres_lib_dirs", "postgres_libs"]:
+    ARGUMENTS.pop(key, None)
 
 # Include godot-cpp SConstruct, passing all command-line arguments
 env = SConscript("godot-cpp/SConstruct", {"env": env, "customs": customs})
@@ -87,9 +102,26 @@ include_dirs = env['include_dirs'].split(',') # Convert comma-separated string t
 doc_output_dir = env['doc_output_dir']        # Directory for documentation output
 precision = env.get('precision', 'single')     # Ensure precision defaults to single
 bundle_id_prefix = env.get('bundle_id_prefix', 'com.gdextension')  # Ensure prefix defaults to com.gdextension
+postgres_enabled = postgres_enabled_opt
+postgres_include_dirs = postgres_include_dirs_opt
+postgres_lib_dirs = postgres_lib_dirs_opt
+postgres_libs = postgres_libs_opt
+
+# On Windows the import library is typically named libpq.lib.
+if env.get('platform') == 'windows' and postgres_libs == ['pq']:
+    postgres_libs = ['libpq']
 
 # Append include directories to CPPPATH
 env.Append(CPPPATH=include_dirs)
+
+if postgres_enabled:
+    env.Append(CPPDEFINES=['EMBER_HAS_LIBPQ'])
+    if postgres_include_dirs:
+        env.Append(CPPPATH=postgres_include_dirs)
+    if postgres_lib_dirs:
+        env.Append(LIBPATH=postgres_lib_dirs)
+    if postgres_libs:
+        env.Append(LIBS=postgres_libs)
 
 # Find all .cpp files recursively in the specified source directories
 sources = find_sources(source_dirs, source_exts)

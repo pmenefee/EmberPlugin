@@ -3,7 +3,19 @@
 	<brief_description>
 	</brief_description>
 	<description>
-		This is a simple class to demonstrate how to create a GDNative extension for Godot. It includes a method to say hello and a property to store some data. You can expand this class with more functionality as needed.
+		This is a simple class to demonstrate how to create a GDNative extension for Godot.
+		It includes a method to say hello and a property to store some data.
+		You can expand this class with more functionality as needed. [Node], [Object].
+		[b]This is bold text[/b]
+
+		For more information, check out the [url=https://docs.godotengine.org/en/stable/tutorials/plugins/editor/custom_editor_plugin.html]Official Documentation[/url].
+
+		Youtube Channel:
+		[url=https://www.youtube.com/@realnikich]@realNikich[/url]
+
+		Support more of my projects and tutorials here!
+		[url=https://ko-fi.com/realnikich]Ko-fi[/url]
+		[url=https://patreon.com/realnikich]Patreon[/url]
 	</description>
 	<tutorials>
 	</tutorials>

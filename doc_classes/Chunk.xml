@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="Chunk" inherits="Node3D" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../godot-cpp/gdextension/gdextension_interface.xsd">
+	<brief_description>
+		A 3D voxel-based chunk that can generate terrain with caves and resources.
+	</brief_description>
+	<description>
+		Chunk represents a 3D volume of voxels that can generate terrain meshes with caves and subterranean resources. Each voxel has density data (determining if it's solid or air) and material data (determining what type of material it is).
+
+		The chunk uses a culled meshing algorithm that only generates faces for voxels that border air, making it efficient for rendering. It supports procedural generation with noise-based terrain and cave systems.
+
+		Material types:
+		- 0: Air
+		- 1: Surface/Dirt (brown)
+		- 2: Stone (gray)
+		- 3: Deep Stone (dark blue-gray)
+		- 4: Ore (gold/yellow)
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="initialize_empty">
+			<return type="void" />
+			<description>
+				Initializes the chunk with all voxels set to air (density = 0).
+			</description>
+		</method>
+		<method name="initialize_with_noise">
+			<return type="void" />
+			<param index="0" name="seed" type="int" />
+			<description>
+				Generates terrain and caves using noise-based procedural generation with the given seed. Creates varied terrain height, cave systems, and places different material types including ore veins.
+			</description>
+		</method>
+		<method name="rebuild_mesh">
+			<return type="void" />
+			<description>
+				Regenerates the mesh from the current voxel data. Call this after manually modifying density or material data.
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="chunk_pos_x" type="int" setter="set_chunk_pos_x" getter="get_chunk_pos_x" default="0">
+			The X coordinate of this chunk in world chunk coordinates.
+		</member>
+		<member name="chunk_pos_y" type="int" setter="set_chunk_pos_y" getter="get_chunk_pos_y" default="0">
+			The Y coordinate of this chunk in world chunk coordinates.
+		</member>
+		<member name="chunk_pos_z" type="int" setter="set_chunk_pos_z" getter="get_chunk_pos_z" default="0">
+			The Z coordinate of this chunk in world chunk coordinates.
+		</member>
+		<member name="chunk_size_x" type="int" setter="set_chunk_size_x" getter="get_chunk_size_x" default="16">
+			The number of voxels in the X dimension. Changing this reinitializes the chunk.
+		</member>
+		<member name="chunk_size_y" type="int" setter="set_chunk_size_y" getter="get_chunk_size_y" default="16">
+			The number of voxels in the Y dimension. Changing this reinitializes the chunk.
+		</member>
+		<member name="chunk_size_z" type="int" setter="set_chunk_size_z" getter="get_chunk_size_z" default="16">
+			The number of voxels in the Z dimension. Changing this reinitializes the chunk.
+		</member>
+		<member name="density_data" type="PackedByteArray" setter="set_density_data" getter="get_density_data">
+			Raw density data for all voxels. 0 = air, 255 = solid. Values &gt; 127 are considered solid. Array size should be chunk_size_x * chunk_size_y * chunk_size_z.
+		</member>
+		<member name="material_data" type="PackedByteArray" setter="set_material_data" getter="get_material_data">
+			Raw material type data for all voxels. Determines the color and type of each voxel. Array size should be chunk_size_x * chunk_size_y * chunk_size_z.
+		</member>
+		<member name="render_material" type="StandardMaterial3D" setter="set_render_material" getter="get_render_material">
+			The material used for rendering the chunk mesh. By default, uses vertex colors to show different material types.
+		</member>
+		<member name="use_material_colors" type="bool" setter="set_use_material_colors" getter="get_use_material_colors" default="true">
+			If true, voxels are colored based on their material type. If false, all voxels use a default gray color.
+		</member>
+	</members>
+</class>

@@ -1,0 +1,36 @@
+#!/usr/bin/env python
+import os
+import sys
+
+repo_root = Dir("#").srcnode().abspath
+
+env = Environment(tools=["default"], PLATFORM="")
+
+if os.name == "nt":
+    msys_gxx = r"C:\msys64\ucrt64\bin\g++.exe"
+    if os.path.isfile(msys_gxx):
+        env["CXX"] = msys_gxx
+
+opts = Variables(args=ARGUMENTS)
+opts.Add('native_test_output_dir', 'Output directory for native test binaries', 'tests/bin')
+
+opts.Update(env)
+
+msys_bin_dir = r"C:\msys64\ucrt64\bin"
+if os.path.isdir(msys_bin_dir):
+    env.PrependENVPath("PATH", msys_bin_dir)
+
+native_test_sources = [
+    os.path.join(repo_root, "tests", "native", "doctest_main.cpp"),
+    os.path.join(repo_root, "tests", "native", "world_generator_service_test.cpp"),
+]
+
+native_output_dir = os.path.join(repo_root, env.get('native_test_output_dir', 'tests/bin'))
+os.makedirs(native_output_dir, exist_ok=True)
+
+env.Append(CPPPATH=[os.path.join(repo_root, "src")])
+env.Append(CXXFLAGS=["-std=gnu++17"])
+
+test_executable = os.path.join(native_output_dir, "ember_native_tests")
+program = env.Program(target=test_executable, source=native_test_sources)
+env.Default(program)

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="WorldGeneratorNode" inherits="Node" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+		Bridge node for procedural world generation workflows.
+	</brief_description>
+	<description>
+		WorldGeneratorNode exposes generation-side service behavior to Godot.
+		Use it to request chunk preview data while terrain generation architecture is expanded.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="ping_generator" qualifiers="const">
+			<return type="String" />
+			<description>
+				Smoke test method returning the generator service status string.
+			</description>
+		</method>
+		<method name="generate_chunk_preview" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="world_id" type="String" />
+			<param index="1" name="cx" type="int" />
+			<param index="2" name="cy" type="int" />
+			<param index="3" name="cz" type="int" />
+			<param index="4" name="lod" type="int" />
+			<description>
+				Builds deterministic chunk preview payload data for pipeline smoke testing.
+			</description>
+		</method>
+	</methods>
+</class>

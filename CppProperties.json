@@ -1,0 +1,27 @@
+{
+	"configurations": [
+		{
+			"name": "GDExtension",
+			"intelliSenseMode": "windows-msvc-x64",
+			"compileCommands": "${projectRoot}/compile_commands.json",
+			"includePath": [
+				"${projectRoot}/src",
+				"${projectRoot}/godot-cpp/include",
+				"${projectRoot}/godot-cpp/gen/include",
+				"${projectRoot}/godot-cpp/gdextension",
+				"C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.*/include",
+				"C:/Program Files (x86)/Windows Kits/10/Include/*/ucrt",
+				"C:/Program Files (x86)/Windows Kits/10/Include/*/shared",
+				"C:/Program Files (x86)/Windows Kits/10/Include/*/um"
+			],
+			"defines": [
+				"TYPED_METHOD_BIND",
+				"NOMINMAX",
+				"WINDOWS_ENABLED",
+				"_HAS_EXCEPTIONS=0",
+				"GDEXTENSION",
+				"DEBUG_ENABLED"
+			]
+		}
+	]
+}
