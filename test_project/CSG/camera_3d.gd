@@ -1,5 +1,6 @@
 extends Camera3D
 
+@export var use_camera_controller: bool = false
 @export var move_speed: float = 10.0
 @export var fast_speed: float = 30.0  # held with Shift
 @export var look_sensitivity: float = 0.003
@@ -8,6 +9,9 @@ extends Camera3D
 var _looking: bool = false
 
 func _ready():
+	if use_camera_controller == false:
+		queue_free()
+	
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED if _looking else Input.MOUSE_MODE_VISIBLE
 
 func _unhandled_input(event: InputEvent):

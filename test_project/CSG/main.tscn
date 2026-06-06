@@ -2,6 +2,7 @@
 
 [ext_resource type="Script" uid="uid://dorosltxe38kj" path="res://CSG/camera_3d.gd" id="1_ud2ic"]
 [ext_resource type="Script" uid="uid://cn57pijkp7w5t" path="res://CSG/node_3d.gd" id="2_3ukyv"]
+[ext_resource type="PackedScene" uid="uid://b7ct61htaxcj4" path="res://player/Player.tscn" id="3_ud2ic"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_0hpd5"]
 sky_horizon_color = Color(0.66224277, 0.6717428, 0.6867428, 1)
@@ -31,3 +32,6 @@ environment = SubResource("Environment_3ukyv")
 transform = Transform3D(1, 0, 0, 0, 0.83440566, 0.55115086, 0, -0.55115086, 0.83440566, 35.935562, 66.14212, 116.92253)
 current = true
 script = ExtResource("1_ud2ic")
+
+[node name="Player" parent="." unique_id=305323266 instance=ExtResource("3_ud2ic")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 62.713623, 5.1160984, 3.3928368)
