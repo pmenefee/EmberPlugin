@@ -1,94 +1,179 @@
 #pragma once
 
 #include "Chunk.hpp"
-#include <godot_cpp/classes/mesh_instance3d.hpp>
-#include <godot_cpp/classes/array_mesh.hpp>
-#include <godot_cpp/classes/label3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/label3d.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
+#include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/templates/vector.hpp>
 #include "godot_cpp/classes/wrapped.hpp"
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 using namespace godot;
 
-// Forward declaration
 namespace ember::bridge::nodes {
 	class WorldMetadataNode;
 }
 
-class Terrain: public Node3D {
+struct PendingChunk {
+	int cx, cy, cz;
+	int   lod         = 0;
+	float voxel_scale = 1.0f;
+	std::vector<uint8_t> density;
+	std::vector<uint8_t> material;
+};
+
+class Terrain : public Node3D {
 	GDCLASS(Terrain, Node3D)
 
-	protected:
-		static void _bind_methods();
+protected:
+	static void _bind_methods();
 
-	private:
-		// Chunk management
-		Vector<Chunk *> chunks;
-		Node3D *chunk_container = nullptr;
+private:
+	// Chunk storage — O(1) hash map lookup
+	// Key encoding: bits 0-15 cx, 16-31 cy, 32-47 cz, 48-55 lod (all signed 16-bit for xyz)
+	std::unordered_map<uint64_t, Chunk*> chunk_map;
+	Node3D* chunk_container = nullptr;
 
-		// Terrain dimensions (in chunks, not voxels)
-		int width = 2;   // Number of chunks in X direction
-		int height = 2;  // Number of chunks in Z direction
-		int depth = 1;   // Number of chunks in Y direction (vertical)
+	// Fixed-grid dimensions (chunks) — used when streaming_mode = false
+	int width  = 2;
+	int height = 2;
+	int depth  = 1;
 
-		// Generation settings
-		int seed = 12345;
-		int chunk_size = 16;  // Voxels per chunk dimension
+	// Generation settings
+	int seed       = 12345;
+	int chunk_size = 16;
 
-		// Island shape settings
-		float island_radius = 256.0f;    // Radius in voxels
-		float island_center_x = 0.0f;    // X center in world coordinates
-		float island_center_z = 0.0f;    // Z center in world coordinates
+	// Island shape
+	float island_radius   = 256.0f;
+	float island_center_x = 0.0f;
+	float island_center_z = 0.0f;
 
-		// Database integration
-		NodePath world_metadata_node_path;
-		String world_id;
-		ember::bridge::nodes::WorldMetadataNode *world_metadata_node = nullptr;
+	// Database integration
+	NodePath world_metadata_node_path;
+	String   world_id;
+	ember::bridge::nodes::WorldMetadataNode* world_metadata_node = nullptr;
 
-		// Debug visualization (legacy, may remove)
-		bool debug_show_debug_tools = false;
+	bool debug_show_debug_tools = false;
 
-		// Chunk generation and management
-		void generate_chunks();
-		void clear_chunks();
-		void link_chunk_neighbors();
-		Chunk* create_chunk(int cx, int cy, int cz);
-		Chunk* get_chunk_at(int cx, int cy, int cz) const;
-		Chunk* load_chunk_from_db(int cx, int cy, int cz);
-		void save_chunk_to_db(Chunk *chunk);
-		ember::bridge::nodes::WorldMetadataNode* get_world_metadata_node();
+	// --- Thread pool ---
+	std::vector<std::thread>          worker_threads;
+	std::queue<std::function<void()>> task_queue;
+	std::mutex                        task_mutex;
+	std::condition_variable           task_cv;
+	std::atomic<bool>                 stop_workers{false};
 
-		// Property getters/setters
-		int get_width() const;
-		void set_width(int p_width);
-		int get_height() const;
-		void set_height(int p_height);
-		int get_depth() const;
-		void set_depth(int p_depth);
-		int get_seed() const;
-		void set_seed(int p_seed);
-		int get_chunk_size() const;
-		void set_chunk_size(int p_size);
-		float get_island_radius() const;
-		void set_island_radius(float p_radius);
-		float get_island_center_x() const;
-		void set_island_center_x(float p_x);
-		float get_island_center_z() const;
-		void set_island_center_z(float p_z);
-		NodePath get_world_metadata_node_path() const;
-		void set_world_metadata_node_path(const NodePath &p_path);
-		String get_world_id() const;
-		void set_world_id(const String &p_world_id);
-		bool get_debug_show_debug_tools() const;
-		void set_debug_show_debug_tools(bool p_show);
+	// --- Async generation results ---
+	std::queue<PendingChunk> pending_results;
+	std::mutex               results_mutex;
+	int                      chunks_expected  = 0;
+	int                      chunks_finalized = 0;
 
-	public:
-		virtual void _ready() override;
-		void regenerate_terrain();
+	// --- Merged LOD meshes (LOD 2 and 3 only) ---
+	// Each node holds the combined geometry of all chunks at that LOD level,
+	// reducing draw calls from O(chunks) to O(1) per LOD band.
+	static constexpr int MERGE_LOD_MIN = 2;
+	MeshInstance3D*         merged_mesh[4]  = {};
+	bool                    merged_dirty[4] = {};
+	Ref<StandardMaterial3D> merged_material;
+
+	void rebuild_merged_mesh(int lod);
+
+	// Returns the density at any world-space position by sampling the finest
+	// available LOD chunk that covers that position.  Used as the cross-LOD
+	// callback in get_density_extended to avoid clamping at LOD boundaries.
+	float sample_density_world(float wx, float wy, float wz) const;
+
+	// --- Streaming mode ---
+	bool     streaming_mode          = false;
+	NodePath player_path;
+	Node3D*  player_node             = nullptr;
+	Vector3  last_player_pos;
+	bool     streaming_ready         = false;
+	float    stream_update_threshold = 8.0f;
+	float    lod_radii[4]            = {64.0f, 256.0f, 512.0f, 1024.0f};
+	int      stream_height_chunks    = 3;
+	std::unordered_set<uint64_t> pending_keys;
+
+	// --- Helpers ---
+	static uint64_t chunk_key(int cx, int cy, int cz, int lod = 0);
+
+	void start_thread_pool();
+	void stop_thread_pool();
+	void worker_loop();
+	void submit_task(std::function<void()> task);
+
+	void    generate_chunks();
+	void    clear_chunks();
+	void    link_chunk_neighbors();
+	void    submit_chunk_generation(int cx, int cy, int cz);
+	void    submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float voxel_scale);
+	void    finalize_chunk(PendingChunk pc);
+	void    link_new_chunk(Chunk* chunk, int cx, int cy, int cz, int lod);
+	void    finish_terrain();
+
+	void    init_streaming();
+	void    update_streaming(const Vector3& player_pos);
+	void    unload_chunk_by_key(uint64_t key);
+
+	Chunk*  get_chunk_at(int cx, int cy, int cz, int lod = 0) const;
+	Chunk*  load_chunk_from_db(int cx, int cy, int cz);
+	void    save_chunk_to_db(Chunk* chunk);
+	ember::bridge::nodes::WorldMetadataNode* get_world_metadata_node();
+
+	// Property getters/setters
+	int   get_width() const;        void set_width(int p_width);
+	int   get_height() const;       void set_height(int p_height);
+	int   get_depth() const;        void set_depth(int p_depth);
+	int   get_seed() const;         void set_seed(int p_seed);
+	int   get_chunk_size() const;   void set_chunk_size(int p_size);
+	float get_island_radius() const;    void set_island_radius(float p_radius);
+	float get_island_center_x() const;  void set_island_center_x(float p_x);
+	float get_island_center_z() const;  void set_island_center_z(float p_z);
+	NodePath get_world_metadata_node_path() const;
+	void     set_world_metadata_node_path(const NodePath& p_path);
+	String   get_world_id() const;
+	void     set_world_id(const String& p_world_id);
+	bool     get_debug_show_debug_tools() const;
+	void     set_debug_show_debug_tools(bool p_show);
+
+	bool     get_streaming_mode() const;
+	void     set_streaming_mode(bool p);
+	NodePath get_player_path() const;
+	void     set_player_path(const NodePath& p);
+	float    get_stream_update_threshold() const;
+	void     set_stream_update_threshold(float p);
+	float    get_lod_0_radius() const;   void set_lod_0_radius(float p);
+	float    get_lod_1_radius() const;   void set_lod_1_radius(float p);
+	float    get_lod_2_radius() const;   void set_lod_2_radius(float p);
+	float    get_lod_3_radius() const;   void set_lod_3_radius(float p);
+	int      get_stream_height_chunks() const;
+	void     set_stream_height_chunks(int p);
+
+public:
+	virtual void _ready() override;
+	virtual void _process(double delta) override;
+	virtual void _exit_tree() override;
+	void regenerate_terrain();
+
+	// Modifies all voxels within a sphere in world space, then rebuilds affected chunks.
+	// density_val: 0 = air (dig), 255 = fully solid (build). material_val: see material table.
+	void modify_sphere(Vector3 world_pos, float radius, int density_val, int material_val);
 };

@@ -1,0 +1,21 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Package: Deploy ember_plugin addon",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-Command",
+				"$dest = 'D:/Godot/ember-and-stone/addons/ember_terrain'; if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }; Copy-Item '${workspaceFolder}/ember_plugin' $dest -Recurse; Compress-Archive -Path $dest -DestinationPath 'D:/Godot/ember-and-stone/addons/ember_plugin.zip' -Force; Write-Host 'Done: addon deployed and zipped.'"
+			],
+			"group": "build",
+			"presentation": {
+				"reveal": "always",
+				"panel": "shared"
+			},
+			"problemMatcher": []
+		}
+	]
+}

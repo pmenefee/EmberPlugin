@@ -1,333 +1,947 @@
 #include "Terrain.hpp"
 #include "godot/nodes/WorldMetadataNode.hpp"
-#include "godot_cpp/classes/mesh_instance3d.hpp"
-#include "godot_cpp/classes/standard_material3d.hpp"
-#include "godot_cpp/core/class_db.hpp"
 #include <godot_cpp/core/print_string.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 using namespace godot;
 
+// ---------------------------------------------------------------------------
+// Chunk key — packs (cx, cy, cz, lod) into a single uint64.
+// bits 0-15:  cx  (int16 range = ±32768 chunks per axis)
+// bits 16-31: cy
+// bits 32-47: cz
+// bits 48-55: lod (uint8)
+// ---------------------------------------------------------------------------
+uint64_t Terrain::chunk_key(int cx, int cy, int cz, int lod) {
+	uint64_t kx = (uint64_t)(uint16_t)(int16_t)cx;
+	uint64_t ky = (uint64_t)(uint16_t)(int16_t)cy;
+	uint64_t kz = (uint64_t)(uint16_t)(int16_t)cz;
+	uint64_t kl = (uint64_t)(uint8_t)lod;
+	return kx | (ky << 16) | (kz << 32) | (kl << 48);
+}
+
+static int key_cx(uint64_t k)  { return (int)(int16_t)(uint16_t)(k & 0xFFFF); }
+static int key_cy(uint64_t k)  { return (int)(int16_t)(uint16_t)((k >> 16) & 0xFFFF); }
+static int key_cz(uint64_t k)  { return (int)(int16_t)(uint16_t)((k >> 32) & 0xFFFF); }
+static int key_lod(uint64_t k) { return (int)((k >> 48) & 0xFF); }
+
+// ---------------------------------------------------------------------------
+// Thread pool
+// ---------------------------------------------------------------------------
+void Terrain::start_thread_pool() {
+	int n = (int)std::thread::hardware_concurrency();
+	if (n <= 0) n = 2;
+	if (n > 8)  n = 8;
+	stop_workers.store(false);
+	worker_threads.reserve(n);
+	for (int i = 0; i < n; ++i)
+		worker_threads.emplace_back([this]() { worker_loop(); });
+	print_line("Terrain: started ", n, " worker threads");
+}
+
+void Terrain::stop_thread_pool() {
+	{
+		std::lock_guard<std::mutex> lock(task_mutex);
+		stop_workers.store(true);
+		while (!task_queue.empty()) task_queue.pop();
+	}
+	task_cv.notify_all();
+	for (auto& t : worker_threads) {
+		if (t.joinable()) t.join();
+	}
+	worker_threads.clear();
+}
+
+void Terrain::worker_loop() {
+	while (true) {
+		std::function<void()> task;
+		{
+			std::unique_lock<std::mutex> lock(task_mutex);
+			task_cv.wait(lock, [this] {
+				return stop_workers.load() || !task_queue.empty();
+			});
+			if (stop_workers.load() && task_queue.empty()) break;
+			task = std::move(task_queue.front());
+			task_queue.pop();
+		}
+		task();
+	}
+}
+
+void Terrain::submit_task(std::function<void()> task) {
+	{
+		std::lock_guard<std::mutex> lock(task_mutex);
+		task_queue.push(std::move(task));
+	}
+	task_cv.notify_one();
+}
+
+// ---------------------------------------------------------------------------
+// Godot lifecycle
+// ---------------------------------------------------------------------------
 void Terrain::_ready() {
-	print_line("Terrain initialized: ", width, "x", height, " chunks");
-
 	if (chunk_container == nullptr) {
-	chunk_container = memnew(Node3D);
-	chunk_container->set_name("ChunkContainer");
-	add_child(chunk_container);
+		chunk_container = memnew(Node3D);
+		chunk_container->set_name("ChunkContainer");
+		add_child(chunk_container);
+	}
+
+	// One shared material for all merged LOD meshes.
+	if (merged_material.is_null()) {
+		merged_material.instantiate();
+		merged_material->set_albedo(Color(1, 1, 1, 1));
+		merged_material->set_shading_mode(BaseMaterial3D::SHADING_MODE_PER_PIXEL);
+		merged_material->set_cull_mode(BaseMaterial3D::CULL_BACK);
+		merged_material->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
+	}
+	for (int lod = MERGE_LOD_MIN; lod < 4; ++lod) {
+		if (merged_mesh[lod] == nullptr) {
+			merged_mesh[lod] = memnew(MeshInstance3D);
+			merged_mesh[lod]->set_name(String("MergedLOD") + String::num_int64(lod));
+			merged_mesh[lod]->set_material_override(merged_material);
+			add_child(merged_mesh[lod]);
+		}
+	}
+
+	start_thread_pool();
+
+	if (streaming_mode) {
+		init_streaming();
+	} else {
+		print_line("Terrain: fixed-grid ", width, "x", depth, "x", height,
+		           " chunks, chunk_size=", chunk_size);
+		generate_chunks();
+	}
 }
 
-generate_chunks();
+void Terrain::_exit_tree() {
+	set_process(false);
+	stop_thread_pool();
 }
 
+void Terrain::_process(double delta) {
+	// Drain completed chunk results from worker threads
+	std::vector<PendingChunk> ready;
+	{
+		std::lock_guard<std::mutex> lock(results_mutex);
+		while (!pending_results.empty()) {
+			ready.push_back(std::move(pending_results.front()));
+			pending_results.pop();
+		}
+	}
+
+	for (auto& pc : ready) {
+		uint64_t key = chunk_key(pc.cx, pc.cy, pc.cz, pc.lod);
+		pending_keys.erase(key);
+		finalize_chunk(std::move(pc));
+		chunks_finalized++;
+		emit_signal("chunk_ready", pc.cx, pc.cy, pc.cz);
+	}
+
+	if (!streaming_mode) {
+		// Fixed-grid: stop processing when all chunks are in
+		if (chunks_expected > 0 && chunks_finalized >= chunks_expected) {
+			chunks_expected  = 0;
+			chunks_finalized = 0;
+			set_process(false);
+			finish_terrain();
+		}
+	} else {
+		// Streaming: fire terrain_ready once when the first batch settles
+		if (!streaming_ready && pending_keys.empty() && !chunk_map.empty()) {
+			streaming_ready = true;
+			finish_terrain();
+		}
+
+		// Resolve player node as soon as it enters the tree
+		if (player_node == nullptr && !player_path.is_empty()) {
+			Node* n = get_node_or_null(player_path);
+			if (n) player_node = Object::cast_to<Node3D>(n);
+		}
+
+		// Update streaming on first tick (before any chunks exist) or when
+		// the player has moved far enough to cross a chunk boundary
+		Vector3 pos = player_node
+		    ? player_node->get_global_position()
+		    : Vector3(0.0f, 0.0f, 0.0f);
+
+		bool first_tick = (!streaming_ready && chunk_map.empty() && pending_keys.empty());
+		if (first_tick || (pos - last_player_pos).length() >= stream_update_threshold) {
+			last_player_pos = pos;
+			update_streaming(pos);
+		}
+
+		// Lazily rebuild merged LOD meshes after chunk streams.
+		for (int lod = MERGE_LOD_MIN; lod < 4; ++lod) {
+			if (merged_dirty[lod]) rebuild_merged_mesh(lod);
+		}
+	}
+}
+
+void Terrain::_bind_methods() {
+	ADD_SIGNAL(MethodInfo("chunk_ready",
+		PropertyInfo(Variant::INT, "cx"),
+		PropertyInfo(Variant::INT, "cy"),
+		PropertyInfo(Variant::INT, "cz")));
+	ADD_SIGNAL(MethodInfo("terrain_ready"));
+
+	ClassDB::bind_method(D_METHOD("regenerate_terrain"), &Terrain::regenerate_terrain);
+	ClassDB::bind_method(
+	    D_METHOD("modify_sphere", "world_pos", "radius", "density", "material"),
+	    &Terrain::modify_sphere);
+
+	// Fixed-grid properties
+	ClassDB::bind_method(D_METHOD("get_width"),  &Terrain::get_width);
+	ClassDB::bind_method(D_METHOD("set_width", "width"), &Terrain::set_width);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "width", PROPERTY_HINT_RANGE, "1,100,1"), "set_width", "get_width");
+
+	ClassDB::bind_method(D_METHOD("get_height"), &Terrain::get_height);
+	ClassDB::bind_method(D_METHOD("set_height", "height"), &Terrain::set_height);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "height", PROPERTY_HINT_RANGE, "1,100,1"), "set_height", "get_height");
+
+	ClassDB::bind_method(D_METHOD("get_depth"),  &Terrain::get_depth);
+	ClassDB::bind_method(D_METHOD("set_depth", "depth"), &Terrain::set_depth);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "depth", PROPERTY_HINT_RANGE, "1,16,1"), "set_depth", "get_depth");
+
+	ClassDB::bind_method(D_METHOD("get_seed"),   &Terrain::get_seed);
+	ClassDB::bind_method(D_METHOD("set_seed", "seed"), &Terrain::set_seed);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "seed"), "set_seed", "get_seed");
+
+	ClassDB::bind_method(D_METHOD("get_chunk_size"), &Terrain::get_chunk_size);
+	ClassDB::bind_method(D_METHOD("set_chunk_size", "size"), &Terrain::set_chunk_size);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "chunk_size", PROPERTY_HINT_RANGE, "8,64,1"), "set_chunk_size", "get_chunk_size");
+
+	ClassDB::bind_method(D_METHOD("get_island_radius"), &Terrain::get_island_radius);
+	ClassDB::bind_method(D_METHOD("set_island_radius", "radius"), &Terrain::set_island_radius);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "island_radius", PROPERTY_HINT_RANGE, "64,8192,16"), "set_island_radius", "get_island_radius");
+
+	ClassDB::bind_method(D_METHOD("get_island_center_x"), &Terrain::get_island_center_x);
+	ClassDB::bind_method(D_METHOD("set_island_center_x", "x"), &Terrain::set_island_center_x);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "island_center_x"), "set_island_center_x", "get_island_center_x");
+
+	ClassDB::bind_method(D_METHOD("get_island_center_z"), &Terrain::get_island_center_z);
+	ClassDB::bind_method(D_METHOD("set_island_center_z", "z"), &Terrain::set_island_center_z);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "island_center_z"), "set_island_center_z", "get_island_center_z");
+
+	ClassDB::bind_method(D_METHOD("get_world_metadata_node_path"), &Terrain::get_world_metadata_node_path);
+	ClassDB::bind_method(D_METHOD("set_world_metadata_node_path", "path"), &Terrain::set_world_metadata_node_path);
+	ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "world_metadata_node_path"), "set_world_metadata_node_path", "get_world_metadata_node_path");
+
+	ClassDB::bind_method(D_METHOD("get_world_id"), &Terrain::get_world_id);
+	ClassDB::bind_method(D_METHOD("set_world_id", "world_id"), &Terrain::set_world_id);
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "world_id"), "set_world_id", "get_world_id");
+
+	ADD_GROUP("Debug", "debug_");
+	ClassDB::bind_method(D_METHOD("get_debug_show_debug_tools"), &Terrain::get_debug_show_debug_tools);
+	ClassDB::bind_method(D_METHOD("set_debug_show_debug_tools", "show"), &Terrain::set_debug_show_debug_tools);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "debug_show_debug_tools"), "set_debug_show_debug_tools", "get_debug_show_debug_tools");
+
+	// Streaming properties
+	ADD_GROUP("Streaming", "");
+	ClassDB::bind_method(D_METHOD("get_streaming_mode"), &Terrain::get_streaming_mode);
+	ClassDB::bind_method(D_METHOD("set_streaming_mode", "enabled"), &Terrain::set_streaming_mode);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "streaming_mode"), "set_streaming_mode", "get_streaming_mode");
+
+	ClassDB::bind_method(D_METHOD("get_player_path"), &Terrain::get_player_path);
+	ClassDB::bind_method(D_METHOD("set_player_path", "path"), &Terrain::set_player_path);
+	ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "player_path"), "set_player_path", "get_player_path");
+
+	ClassDB::bind_method(D_METHOD("get_stream_update_threshold"), &Terrain::get_stream_update_threshold);
+	ClassDB::bind_method(D_METHOD("set_stream_update_threshold", "t"), &Terrain::set_stream_update_threshold);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "stream_update_threshold", PROPERTY_HINT_RANGE, "1,64,1"), "set_stream_update_threshold", "get_stream_update_threshold");
+
+	ClassDB::bind_method(D_METHOD("get_lod_0_radius"), &Terrain::get_lod_0_radius);
+	ClassDB::bind_method(D_METHOD("set_lod_0_radius", "r"), &Terrain::set_lod_0_radius);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_0_radius", PROPERTY_HINT_RANGE, "16,512,8"), "set_lod_0_radius", "get_lod_0_radius");
+
+	ClassDB::bind_method(D_METHOD("get_lod_1_radius"), &Terrain::get_lod_1_radius);
+	ClassDB::bind_method(D_METHOD("set_lod_1_radius", "r"), &Terrain::set_lod_1_radius);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_1_radius", PROPERTY_HINT_RANGE, "32,1024,16"), "set_lod_1_radius", "get_lod_1_radius");
+
+	ClassDB::bind_method(D_METHOD("get_lod_2_radius"), &Terrain::get_lod_2_radius);
+	ClassDB::bind_method(D_METHOD("set_lod_2_radius", "r"), &Terrain::set_lod_2_radius);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_2_radius", PROPERTY_HINT_RANGE, "64,2048,32"), "set_lod_2_radius", "get_lod_2_radius");
+
+	ClassDB::bind_method(D_METHOD("get_lod_3_radius"), &Terrain::get_lod_3_radius);
+	ClassDB::bind_method(D_METHOD("set_lod_3_radius", "r"), &Terrain::set_lod_3_radius);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_3_radius", PROPERTY_HINT_RANGE, "128,4096,64"), "set_lod_3_radius", "get_lod_3_radius");
+
+	ClassDB::bind_method(D_METHOD("get_stream_height_chunks"), &Terrain::get_stream_height_chunks);
+	ClassDB::bind_method(D_METHOD("set_stream_height_chunks", "n"), &Terrain::set_stream_height_chunks);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "stream_height_chunks", PROPERTY_HINT_RANGE, "1,16,1"), "set_stream_height_chunks", "get_stream_height_chunks");
+}
+
+// ---------------------------------------------------------------------------
+// Chunk generation — fixed-grid mode
+// ---------------------------------------------------------------------------
 void Terrain::generate_chunks() {
 	clear_chunks();
 
-	print_line("Generating ", width * height * depth, " chunks...");
+	chunks_expected  = 0;
+	chunks_finalized = 0;
 
 	world_metadata_node = get_world_metadata_node();
 
-	for (int cy = 0; cy < depth; ++cy) {
+	print_line("Terrain: queuing ", width * height * depth, " chunks...");
+
+	for (int cy = 0; cy < depth;  ++cy) {
 	for (int cz = 0; cz < height; ++cz) {
-	for (int cx = 0; cx < width; ++cx) {
-	Chunk *chunk = nullptr;
+	for (int cx = 0; cx < width;  ++cx) {
+
+		if (world_metadata_node != nullptr && !world_id.is_empty()) {
+			Chunk* chunk = load_chunk_from_db(cx, cy, cz);
+			if (chunk != nullptr) {
+				chunk->set_position(Vector3(
+				    (float)(cx * chunk_size),
+				    (float)(cy * chunk_size),
+				    (float)(cz * chunk_size)));
+				chunk_container->add_child(chunk);
+				chunk_map[chunk_key(cx, cy, cz, 0)] = chunk;
+				emit_signal("chunk_ready", cx, cy, cz);
+				continue;
+			}
+		}
+
+		chunks_expected++;
+		submit_chunk_generation(cx, cy, cz);
+	}}}
+
+	if (chunks_expected > 0) {
+		set_process(true);
+	} else {
+		finish_terrain();
+	}
+}
+
+void Terrain::submit_chunk_generation(int cx, int cy, int cz) {
+	submit_chunk_generation_lod(cx, cy, cz, 0, 1.0f);
+}
+
+void Terrain::submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float voxel_scale) {
+	int   cs  = chunk_size;
+	int   s   = seed;
+	float ir  = island_radius;
+	float icx = island_center_x;
+	float icz = island_center_z;
+	float vs  = voxel_scale;
+
+	submit_task([this, cx, cy, cz, lod, cs, s, ir, icx, icz, vs]() {
+		PendingChunk pc;
+		pc.cx          = cx;
+		pc.cy          = cy;
+		pc.cz          = cz;
+		pc.lod         = lod;
+		pc.voxel_scale = vs;
+		Chunk::compute_noise_data(cx, cy, cz, cs, s, ir, icx, icz,
+		                          pc.density, pc.material, vs);
+		{
+			std::lock_guard<std::mutex> lock(results_mutex);
+			pending_results.push(std::move(pc));
+		}
+	});
+}
+
+// Called on the main thread — creates the Chunk node and adds it to the scene.
+// In streaming mode, also does incremental neighbor linking and mesh build.
+void Terrain::finalize_chunk(PendingChunk pc) {
+	Chunk* chunk = memnew(Chunk);
+	chunk->set_chunk_pos_x(pc.cx);
+	chunk->set_chunk_pos_y(pc.cy);
+	chunk->set_chunk_pos_z(pc.cz);
+	chunk->set_chunk_size_x(chunk_size);
+	chunk->set_chunk_size_y(chunk_size);
+	chunk->set_chunk_size_z(chunk_size);
+	chunk->set_lod_level(pc.lod);
+	chunk->set_name(String("Chunk_")
+	    + String::num_int64(pc.lod) + "_"
+	    + String::num_int64(pc.cx)  + "_"
+	    + String::num_int64(pc.cy)  + "_"
+	    + String::num_int64(pc.cz));
+
+	PackedByteArray density_pba, material_pba;
+	density_pba.resize((int)pc.density.size());
+	material_pba.resize((int)pc.material.size());
+	memcpy(density_pba.ptrw(), pc.density.data(), pc.density.size());
+	memcpy(material_pba.ptrw(), pc.material.data(), pc.material.size());
+	chunk->set_density_data(density_pba);
+	chunk->set_material_data(material_pba);
 
 	if (world_metadata_node != nullptr && !world_id.is_empty()) {
-	chunk = load_chunk_from_db(cx, cy, cz);
+		save_chunk_to_db(chunk);
 	}
 
-	if (chunk == nullptr) {
-	chunk = create_chunk(cx, cy, cz);
+	float world_x = (float)pc.cx * chunk_size * pc.voxel_scale;
+	float world_y = (float)pc.cy * chunk_size * pc.voxel_scale;
+	float world_z = (float)pc.cz * chunk_size * pc.voxel_scale;
+	chunk->set_position(Vector3(world_x, world_y, world_z));
+	if (pc.voxel_scale != 1.0f) {
+		chunk->set_scale(Vector3(pc.voxel_scale, pc.voxel_scale, pc.voxel_scale));
 	}
 
-	if (chunk != nullptr) {
-	chunk->set_position(Vector3(cx * chunk_size, cy * chunk_size, cz * chunk_size));
+	// Provide a world-space density sampler so get_density_extended can cross
+	// LOD band boundaries instead of clamping at transition seams.
+	chunk->set_cross_lod_fn([this](float wx, float wy, float wz) {
+		return sample_density_world(wx, wy, wz);
+	});
+
 	chunk_container->add_child(chunk);
-	chunks.push_back(chunk);
-}
-	}
-	}
-}
+	chunk_map[chunk_key(pc.cx, pc.cy, pc.cz, pc.lod)] = chunk;
 
-print_line("Terrain generation complete: ", chunks.size(), " chunks created");
-
-// Link neighbors for inter-chunk culling
-link_chunk_neighbors();
-
-// Rebuild all chunk meshes now that neighbors are linked
-print_line("Rebuilding chunk meshes with neighbor culling...");
-for (int i = 0; i < chunks.size(); ++i) {
-	if (chunks[i] != nullptr) {
-		chunks[i]->rebuild_mesh();
+	// In streaming mode: link neighbors immediately and build this chunk's mesh.
+	// In fixed-grid mode: finish_terrain() does a single batch link + rebuild.
+	if (streaming_mode) {
+		link_new_chunk(chunk, pc.cx, pc.cy, pc.cz, pc.lod);
+		// For LOD 2+: hide the individual mesh and let the merged mesh show it.
+		if (pc.lod >= MERGE_LOD_MIN) {
+			chunk->set_mesh_visible(false);
+			merged_dirty[pc.lod] = true;
+		}
 	}
 }
 
-print_line("Terrain generation complete with inter-chunk culling");
+// Incrementally links a newly placed chunk to its existing same-LOD neighbors
+// and rebuilds affected meshes so seams update in real time.
+//
+// Edge-adjacent chunks (2-hop diagonal neighbors) are also rebuilt because
+// gradient normals at chunk corners sample density through a chain of two face
+// neighbors.  Example: chunk (6,1,3)'s gradient at its -X/+Y corner calls
+// density_fn(-1,16,z), which chains (6,1,3)→(5,1,3)→(5,2,3).  When chunk
+// (5,2,3) arrives it sets (5,1,3)'s +Y slot, making that chain valid — but
+// only (5,1,3) is a face neighbor of (5,2,3) and gets a direct rebuild trigger.
+// (6,1,3) is an edge neighbor; without this extra pass it would keep using the
+// stale gradient that was computed before (5,2,3) existed.
+void Terrain::link_new_chunk(Chunk* chunk, int cx, int cy, int cz, int lod) {
+	static const int dx[6] = {-1, 1, 0, 0, 0, 0};
+	static const int dy[6] = { 0, 0,-1, 1, 0, 0};
+	static const int dz[6] = { 0, 0, 0, 0,-1, 1};
+	static const NeighborDirection self_dir[6] = {
+	    NEIGHBOR_NEG_X, NEIGHBOR_POS_X,
+	    NEIGHBOR_NEG_Y, NEIGHBOR_POS_Y,
+	    NEIGHBOR_NEG_Z, NEIGHBOR_POS_Z
+	};
+	static const NeighborDirection back_dir[6] = {
+	    NEIGHBOR_POS_X, NEIGHBOR_NEG_X,
+	    NEIGHBOR_POS_Y, NEIGHBOR_NEG_Y,
+	    NEIGHBOR_POS_Z, NEIGHBOR_NEG_Z
+	};
+
+	// Link this chunk to its 6 face neighbors and rebuild them.
+	for (int d = 0; d < 6; ++d) {
+		Chunk* nb = get_chunk_at(cx + dx[d], cy + dy[d], cz + dz[d], lod);
+		chunk->set_neighbor(self_dir[d], nb);
+		if (nb) {
+			nb->set_neighbor(back_dir[d], chunk);
+			nb->rebuild_mesh();
+		}
+	}
+	chunk->rebuild_mesh();
+
+	// Rebuild the 12 edge-adjacent chunks (2-hop diagonals).  Their gradient
+	// chains pass through one of this chunk's face neighbors, so they need a
+	// re-bake now that the face neighbor's back-link to this chunk is set.
+	static const int edx[12] = {-1,-1, 1, 1,  -1,-1, 1, 1,   0, 0, 0, 0};
+	static const int edy[12] = {-1, 1,-1, 1,   0, 0, 0, 0,  -1,-1, 1, 1};
+	static const int edz[12] = { 0, 0, 0, 0,  -1, 1,-1, 1,  -1, 1,-1, 1};
+	for (int e = 0; e < 12; ++e) {
+		Chunk* en = get_chunk_at(cx + edx[e], cy + edy[e], cz + edz[e], lod);
+		if (en) en->rebuild_mesh();
+	}
+}
+
+// Called once the initial batch is done (fixed-grid or first streaming pass).
+void Terrain::finish_terrain() {
+	if (!streaming_mode) {
+		print_line("Terrain: linking neighbors and building meshes...");
+		link_chunk_neighbors();
+		for (auto& [key, chunk] : chunk_map) {
+			if (chunk != nullptr) chunk->rebuild_mesh();
+		}
+		// Hide per-chunk meshes for merged LODs and build the merged meshes.
+		for (auto& [key, chunk] : chunk_map) {
+			if (chunk != nullptr && key_lod(key) >= MERGE_LOD_MIN)
+				chunk->set_mesh_visible(false);
+		}
+		for (int lod = MERGE_LOD_MIN; lod < 4; ++lod) {
+			rebuild_merged_mesh(lod);
+		}
+	}
+	print_line("Terrain: ready (", chunk_map.size(), " chunks)");
+	emit_signal("terrain_ready");
+}
+
+// ---------------------------------------------------------------------------
+// Streaming mode
+// ---------------------------------------------------------------------------
+void Terrain::init_streaming() {
+	streaming_ready  = false;
+	chunks_expected  = 0;
+	chunks_finalized = 0;
+	pending_keys.clear();
+
+	if (!player_path.is_empty()) {
+		Node* n = get_node_or_null(player_path);
+		if (n) player_node = Object::cast_to<Node3D>(n);
+	}
+
+	set_process(true);
+	print_line("Terrain: streaming mode, LOD radii=[",
+	    lod_radii[0], ",", lod_radii[1], ",", lod_radii[2], ",", lod_radii[3],
+	    "], height_chunks=", stream_height_chunks,
+	    ", update_threshold=", stream_update_threshold, "m");
+}
+
+// CLIPBOX streaming: for each of 4 LOD rings, compute the desired set of
+// chunks (box-shaped shell around the player), submit new ones, unload old ones.
+void Terrain::update_streaming(const Vector3& player_pos) {
+	for (int lod = 0; lod < 4; ++lod) {
+		float vs             = (float)(1 << lod);           // 1, 2, 4, 8
+		float chunk_world_sz = (float)chunk_size * vs;
+		float outer_r        = lod_radii[lod];
+		float inner_r        = (lod > 0) ? lod_radii[lod - 1] : 0.0f;
+
+		// Bounding box in chunk grid coordinates
+		int cx_min = (int)std::floor((player_pos.x - outer_r) / chunk_world_sz);
+		int cx_max = (int)std::floor((player_pos.x + outer_r) / chunk_world_sz);
+		int cz_min = (int)std::floor((player_pos.z - outer_r) / chunk_world_sz);
+		int cz_max = (int)std::floor((player_pos.z + outer_r) / chunk_world_sz);
+
+		// Build desired set: chunk centre must be inside outer box, outside inner box
+		std::unordered_set<uint64_t> desired;
+		for (int cz = cz_min; cz <= cz_max; ++cz) {
+			for (int cx = cx_min; cx <= cx_max; ++cx) {
+				float cx_world = (cx + 0.5f) * chunk_world_sz;
+				float cz_world = (cz + 0.5f) * chunk_world_sz;
+				float adx = std::abs(cx_world - player_pos.x);
+				float adz = std::abs(cz_world - player_pos.z);
+				if (adx > outer_r || adz > outer_r) continue;
+				if (lod > 0 && adx < inner_r && adz < inner_r) continue;
+				for (int cy = 0; cy < stream_height_chunks; ++cy) {
+					desired.insert(chunk_key(cx, cy, cz, lod));
+				}
+			}
+		}
+
+		// Submit newly desired chunks
+		for (uint64_t key : desired) {
+			if (chunk_map.count(key) == 0 && pending_keys.count(key) == 0) {
+				pending_keys.insert(key);
+				submit_chunk_generation_lod(
+				    key_cx(key), key_cy(key), key_cz(key), lod, vs);
+			}
+		}
+
+		// Unload chunks that are no longer desired at this LOD
+		std::vector<uint64_t> to_unload;
+		for (auto& [key, chunk] : chunk_map) {
+			if (key_lod(key) != lod) continue;
+			if (desired.count(key) == 0) to_unload.push_back(key);
+		}
+		for (uint64_t key : to_unload) unload_chunk_by_key(key);
+	}
+}
+
+// Removes a chunk from the scene, clears its neighbor back-references,
+// and triggers narrow mesh rebuilds on its former neighbors.
+void Terrain::unload_chunk_by_key(uint64_t key) {
+	auto it = chunk_map.find(key);
+	if (it == chunk_map.end()) return;
+	Chunk* chunk = it->second;
+	int unloading_lod = key_lod(key);
+	chunk_map.erase(it);
+	if (chunk == nullptr) return;
+
+	static const NeighborDirection back_dir[6] = {
+	    NEIGHBOR_POS_X, NEIGHBOR_NEG_X,
+	    NEIGHBOR_POS_Y, NEIGHBOR_NEG_Y,
+	    NEIGHBOR_POS_Z, NEIGHBOR_NEG_Z
+	};
+
+	for (int d = 0; d < 6; ++d) {
+		Chunk* nb = chunk->get_neighbor((NeighborDirection)d);
+		if (nb) {
+			nb->set_neighbor(back_dir[d], nullptr);
+			nb->rebuild_mesh();
+		}
+	}
+
+	if (world_metadata_node != nullptr && !world_id.is_empty()) {
+		save_chunk_to_db(chunk);
+	}
+
+	chunk->queue_free();
+
+	// Distant LOD levels use a merged mesh — mark it for rebuild.
+	if (unloading_lod >= MERGE_LOD_MIN) {
+		merged_dirty[unloading_lod] = true;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Chunk management — shared helpers
+// ---------------------------------------------------------------------------
+void Terrain::clear_chunks() {
+	set_process(false);
+	{
+		std::lock_guard<std::mutex> lock(results_mutex);
+		while (!pending_results.empty()) pending_results.pop();
+	}
+	pending_keys.clear();
+	for (auto& [key, chunk] : chunk_map) {
+		if (chunk != nullptr) chunk->queue_free();
+	}
+	chunk_map.clear();
+	streaming_ready  = false;
+	chunks_expected  = 0;
+	chunks_finalized = 0;
+	for (int lod = MERGE_LOD_MIN; lod < 4; ++lod) {
+		merged_dirty[lod] = false;
+		if (merged_mesh[lod]) merged_mesh[lod]->set_mesh(Ref<ArrayMesh>());
+	}
 }
 
 void Terrain::link_chunk_neighbors() {
-	// For each chunk, find and link its 6 neighbors
-	for (int i = 0; i < chunks.size(); ++i) {
-		Chunk *chunk = chunks[i];
+	for (auto& [key, chunk] : chunk_map) {
 		if (chunk == nullptr) continue;
-
-		int cx = chunk->get_chunk_pos_x();
-		int cy = chunk->get_chunk_pos_y();
-		int cz = chunk->get_chunk_pos_z();
-
-		// Link each of the 6 neighbors
-		chunk->set_neighbor(NEIGHBOR_NEG_X, get_chunk_at(cx - 1, cy, cz));
-		chunk->set_neighbor(NEIGHBOR_POS_X, get_chunk_at(cx + 1, cy, cz));
-		chunk->set_neighbor(NEIGHBOR_NEG_Y, get_chunk_at(cx, cy - 1, cz));
-		chunk->set_neighbor(NEIGHBOR_POS_Y, get_chunk_at(cx, cy + 1, cz));
-		chunk->set_neighbor(NEIGHBOR_NEG_Z, get_chunk_at(cx, cy, cz - 1));
-		chunk->set_neighbor(NEIGHBOR_POS_Z, get_chunk_at(cx, cy, cz + 1));
+		int cx  = chunk->get_chunk_pos_x();
+		int cy  = chunk->get_chunk_pos_y();
+		int cz  = chunk->get_chunk_pos_z();
+		int lod = chunk->get_lod_level();
+		chunk->set_neighbor(NEIGHBOR_NEG_X, get_chunk_at(cx - 1, cy,     cz,     lod));
+		chunk->set_neighbor(NEIGHBOR_POS_X, get_chunk_at(cx + 1, cy,     cz,     lod));
+		chunk->set_neighbor(NEIGHBOR_NEG_Y, get_chunk_at(cx,     cy - 1, cz,     lod));
+		chunk->set_neighbor(NEIGHBOR_POS_Y, get_chunk_at(cx,     cy + 1, cz,     lod));
+		chunk->set_neighbor(NEIGHBOR_NEG_Z, get_chunk_at(cx,     cy,     cz - 1, lod));
+		chunk->set_neighbor(NEIGHBOR_POS_Z, get_chunk_at(cx,     cy,     cz + 1, lod));
 	}
 }
 
-Chunk* Terrain::get_chunk_at(int cx, int cy, int cz) const {
-	// Linear search through chunks to find one at the given coordinates
-	for (int i = 0; i < chunks.size(); ++i) {
-		Chunk *chunk = chunks[i];
-		if (chunk != nullptr &&
-			chunk->get_chunk_pos_x() == cx &&
-			chunk->get_chunk_pos_y() == cy &&
-			chunk->get_chunk_pos_z() == cz) {
-			return chunk;
-		}
-	}
-	return nullptr;
+Chunk* Terrain::get_chunk_at(int cx, int cy, int cz, int lod) const {
+	auto it = chunk_map.find(chunk_key(cx, cy, cz, lod));
+	return (it != chunk_map.end()) ? it->second : nullptr;
 }
 
-void Terrain::clear_chunks() {
-for (int i = 0; i < chunks.size(); ++i) {
-if (chunks[i] != nullptr) {
-chunks[i]->queue_free();
-}
-}
-chunks.clear();
-}
+// ---------------------------------------------------------------------------
+// Database helpers
+// ---------------------------------------------------------------------------
+Chunk* Terrain::load_chunk_from_db(int cx, int cy, int cz) {
+	if (world_metadata_node == nullptr || world_id.is_empty()) return nullptr;
 
-Chunk* Terrain::create_chunk(int cx, int cy, int cz) {
-	Chunk *chunk = memnew(Chunk);
+	Dictionary result = world_metadata_node->get_chunk(world_id, cx, cy, cz, 0);
+	if (!result.has("success") || !(bool)result["success"]) return nullptr;
+
+	print_line("Terrain: loaded chunk (", cx, ",", cy, ",", cz, ") from DB");
+
+	Chunk* chunk = memnew(Chunk);
 	chunk->set_chunk_pos_x(cx);
 	chunk->set_chunk_pos_y(cy);
 	chunk->set_chunk_pos_z(cz);
 	chunk->set_chunk_size_x(chunk_size);
 	chunk->set_chunk_size_y(chunk_size);
 	chunk->set_chunk_size_z(chunk_size);
-	chunk->set_name(String("Chunk_") + String::num_int64(cx) + "_" + String::num_int64(cy) + "_" + String::num_int64(cz));
+	chunk->set_name(String("Chunk_0_")
+	    + String::num_int64(cx) + "_"
+	    + String::num_int64(cy) + "_"
+	    + String::num_int64(cz));
 
-	// Use the new island-aware generation method
-	chunk->initialize_with_noise_and_island(seed, island_radius, island_center_x, island_center_z);
-	chunk->rebuild_mesh();
-
-	if (world_metadata_node != nullptr && !world_id.is_empty()) {
-		save_chunk_to_db(chunk);
-	}
+	if (result.has("density_data"))  chunk->set_density_data(result["density_data"]);
+	if (result.has("material_data")) chunk->set_material_data(result["material_data"]);
 
 	return chunk;
 }
 
-Chunk* Terrain::load_chunk_from_db(int cx, int cy, int cz) {
-if (world_metadata_node == nullptr || world_id.is_empty()) {
-return nullptr;
-}
+void Terrain::save_chunk_to_db(Chunk* chunk) {
+	if (world_metadata_node == nullptr || world_id.is_empty() || chunk == nullptr) return;
 
-Dictionary result = world_metadata_node->get_chunk(world_id, cx, cy, cz, 0);
+	Dictionary result = world_metadata_node->upsert_chunk(
+	    world_id,
+	    chunk->get_chunk_pos_x(),
+	    chunk->get_chunk_pos_y(),
+	    chunk->get_chunk_pos_z(),
+	    0,
+	    chunk->get_density_data(),
+	    chunk->get_material_data());
 
-if (result.has("success") && (bool)result["success"]) {
-print_line("Loaded chunk (", cx, ", ", cy, ", ", cz, ") from database");
-
-Chunk *chunk = memnew(Chunk);
-chunk->set_chunk_pos_x(cx);
-chunk->set_chunk_pos_y(cy);
-chunk->set_chunk_pos_z(cz);
-chunk->set_chunk_size_x(chunk_size);
-chunk->set_chunk_size_y(chunk_size);
-chunk->set_chunk_size_z(chunk_size);
-chunk->set_name(String("Chunk_") + String::num_int64(cx) + "_" + String::num_int64(cy) + "_" + String::num_int64(cz));
-
-if (result.has("density_data")) {
-chunk->set_density_data(result["density_data"]);
-}
-if (result.has("material_data")) {
-chunk->set_material_data(result["material_data"]);
-}
-
-return chunk;
-}
-
-return nullptr;
-}
-
-void Terrain::save_chunk_to_db(Chunk *chunk) {
-if (world_metadata_node == nullptr || world_id.is_empty() || chunk == nullptr) {
-return;
-}
-
-Dictionary result = world_metadata_node->upsert_chunk(
-world_id,
-chunk->get_chunk_pos_x(),
-chunk->get_chunk_pos_y(),
-chunk->get_chunk_pos_z(),
-0,
-chunk->get_density_data(),
-chunk->get_material_data()
-);
-
-if (result.has("success") && (bool)result["success"]) {
-print_line("Saved chunk to database");
-}
+	if (result.has("success") && (bool)result["success"]) {
+		print_line("Terrain: saved chunk to DB");
+	}
 }
 
 ember::bridge::nodes::WorldMetadataNode* Terrain::get_world_metadata_node() {
-if (world_metadata_node_path.is_empty()) {
-return nullptr;
+	if (world_metadata_node_path.is_empty()) return nullptr;
+	Node* node = get_node_or_null(world_metadata_node_path);
+	return node ? Object::cast_to<ember::bridge::nodes::WorldMetadataNode>(node) : nullptr;
 }
 
-Node *node = get_node_or_null(world_metadata_node_path);
-if (node != nullptr) {
-return Object::cast_to<ember::bridge::nodes::WorldMetadataNode>(node);
+// Modifies all voxels within a sphere centred at world_pos, then rebuilds
+// only the affected chunks.  Safe to call from the main thread at any time.
+void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, int material_val) {
+	uint8_t d  = (uint8_t)std::max(0, std::min(255, density_val));
+	uint8_t m  = (uint8_t)std::max(0, std::min(255, material_val));
+	float   r2 = radius * radius;
+
+	std::unordered_set<uint64_t> to_rebuild;
+
+	for (auto& [key, chunk] : chunk_map) {
+		if (chunk == nullptr) continue;
+
+		int   lod = chunk->get_lod_level();
+		float vs  = (float)(1 << lod);
+		int   cx  = chunk->get_chunk_pos_x();
+		int   cy  = chunk->get_chunk_pos_y();
+		int   cz  = chunk->get_chunk_pos_z();
+
+		// Chunk AABB in world space
+		float wmin_x = cx * chunk_size * vs;
+		float wmin_y = cy * chunk_size * vs;
+		float wmin_z = cz * chunk_size * vs;
+		float wmax_x = wmin_x + chunk_size * vs;
+		float wmax_y = wmin_y + chunk_size * vs;
+		float wmax_z = wmin_z + chunk_size * vs;
+
+		// Broad-phase: skip chunks whose AABB doesn't overlap the sphere AABB
+		if (world_pos.x + radius < wmin_x || world_pos.x - radius > wmax_x) continue;
+		if (world_pos.y + radius < wmin_y || world_pos.y - radius > wmax_y) continue;
+		if (world_pos.z + radius < wmin_z || world_pos.z - radius > wmax_z) continue;
+
+		bool modified = false;
+		for (int vz = 0; vz < chunk_size; ++vz) {
+			for (int vy = 0; vy < chunk_size; ++vy) {
+				for (int vx = 0; vx < chunk_size; ++vx) {
+					// World-space centre of this voxel
+					float wx = ((float)cx * chunk_size + vx + 0.5f) * vs;
+					float wy = ((float)cy * chunk_size + vy + 0.5f) * vs;
+					float wz = ((float)cz * chunk_size + vz + 0.5f) * vs;
+					float dx = wx - world_pos.x;
+					float dy = wy - world_pos.y;
+					float dz = wz - world_pos.z;
+					if (dx*dx + dy*dy + dz*dz <= r2) {
+						chunk->set_density(vx, vy, vz, d);
+						if (d > 0) chunk->set_material(vx, vy, vz, m);
+						modified = true;
+					}
+				}
+			}
+		}
+
+		if (modified) {
+			to_rebuild.insert(key);
+			// Boundary cells in face-neighbors sample this chunk's voxels via
+			// get_density_extended, so those meshes must also be regenerated.
+			for (int d = 0; d < 6; ++d) {
+				Chunk* nb = chunk->get_neighbor((NeighborDirection)d);
+				if (nb) {
+					to_rebuild.insert(chunk_key(
+						nb->get_chunk_pos_x(),
+						nb->get_chunk_pos_y(),
+						nb->get_chunk_pos_z(),
+						nb->get_lod_level()));
+				}
+			}
+		}
+	}
+
+	bool merged_needs_rebuild[4] = {};
+	for (uint64_t key : to_rebuild) {
+		auto it = chunk_map.find(key);
+		if (it != chunk_map.end() && it->second) {
+			it->second->rebuild_mesh();
+			int lod = key_lod(key);
+			if (lod >= MERGE_LOD_MIN) merged_needs_rebuild[lod] = true;
+		}
+	}
+	for (int lod = MERGE_LOD_MIN; lod < 4; ++lod) {
+		if (merged_needs_rebuild[lod]) rebuild_merged_mesh(lod);
+	}
 }
 
-return nullptr;
+// Rebuilds the single merged ArrayMesh for one distant LOD level.
+// Samples density at an arbitrary world-space position by querying the finest
+// LOD chunk that covers it.  Used as the cross-LOD density callback set on
+// every chunk so get_density_extended can look across LOD band boundaries
+// instead of clamping to the nearest interior voxel.
+float Terrain::sample_density_world(float wx, float wy, float wz) const {
+	for (int lod = 0; lod < 4; ++lod) {
+		float vs  = (float)(1 << lod);
+		float csf = (float)chunk_size;
+		int cx = (int)floorf(wx / (csf * vs));
+		int cy = (int)floorf(wy / (csf * vs));
+		int cz = (int)floorf(wz / (csf * vs));
+		Chunk* c = get_chunk_at(cx, cy, cz, lod);
+		if (!c) continue;
+		int lx = (int)floorf(wx / vs) - cx * chunk_size;
+		int ly = (int)floorf(wy / vs) - cy * chunk_size;
+		int lz = (int)floorf(wz / vs) - cz * chunk_size;
+		lx = std::max(0, std::min(chunk_size - 1, lx));
+		ly = std::max(0, std::min(chunk_size - 1, ly));
+		lz = std::max(0, std::min(chunk_size - 1, lz));
+		return (float)c->get_density(lx, ly, lz);
+	}
+	return 0.0f; // no chunk loaded at this position; treat as air
+}
+
+// Reads vertex data from each chunk's hidden per-chunk mesh, applies the
+// chunk's world-space offset (position + LOD scale), and assembles one mesh.
+// No collision is built — distant LOD terrain is out of player reach.
+void Terrain::rebuild_merged_mesh(int lod) {
+	merged_dirty[lod] = false;
+	if (!merged_mesh[lod]) return;
+
+	PackedVector3Array all_verts;
+	PackedVector3Array all_norms;
+	PackedColorArray   all_colors;
+
+	float vs = (float)(1 << lod);
+
+	for (auto& [key, chunk] : chunk_map) {
+		if (chunk == nullptr || key_lod(key) != lod) continue;
+
+		Array arrs = chunk->get_surface_arrays();
+		if (arrs.is_empty()) continue;
+
+		PackedVector3Array verts = arrs[Mesh::ARRAY_VERTEX];
+		if (verts.is_empty()) continue;
+		PackedVector3Array norms  = arrs[Mesh::ARRAY_NORMAL];
+		PackedColorArray   colors = arrs[Mesh::ARRAY_COLOR];
+
+		// Chunks at LOD >= 2 are scaled: mesh local space is 0..chunk_size,
+		// but each local unit = vs world units.  Transform to Terrain local space:
+		//   world_v = chunk_position + vs * local_v
+		Vector3 pos = chunk->get_position();
+		for (int i = 0; i < verts.size(); ++i) {
+			all_verts.push_back(pos + verts[i] * vs);
+		}
+		for (int i = 0; i < norms.size(); ++i) {
+			all_norms.push_back(norms[i]);  // normals are direction vectors, unaffected by uniform scale
+		}
+		for (int i = 0; i < colors.size(); ++i) {
+			all_colors.push_back(colors[i]);
+		}
+	}
+
+	Ref<ArrayMesh> mesh;
+	mesh.instantiate();
+	if (all_verts.size() > 0) {
+		Array surface_array;
+		surface_array.resize(Mesh::ARRAY_MAX);
+		surface_array[Mesh::ARRAY_VERTEX] = all_verts;
+		surface_array[Mesh::ARRAY_NORMAL] = all_norms;
+		surface_array[Mesh::ARRAY_COLOR]  = all_colors;
+		mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, surface_array);
+	}
+	merged_mesh[lod]->set_mesh(mesh);
 }
 
 void Terrain::regenerate_terrain() {
-generate_chunks();
+	{
+		std::lock_guard<std::mutex> lock(task_mutex);
+		while (!task_queue.empty()) task_queue.pop();
+	}
+	if (streaming_mode) {
+		clear_chunks();
+		init_streaming();
+	} else {
+		generate_chunks();
+	}
 }
 
-void Terrain::_bind_methods() {
-ClassDB::bind_method(D_METHOD("regenerate_terrain"), &Terrain::regenerate_terrain);
-
-ClassDB::bind_method(D_METHOD("get_width"), &Terrain::get_width);
-ClassDB::bind_method(D_METHOD("set_width", "width"), &Terrain::set_width);
-ADD_PROPERTY(PropertyInfo(Variant::INT, "width", PROPERTY_HINT_RANGE, "1,100,1"), "set_width", "get_width");
-
-ClassDB::bind_method(D_METHOD("get_height"), &Terrain::get_height);
-ClassDB::bind_method(D_METHOD("set_height", "height"), &Terrain::set_height);
-ADD_PROPERTY(PropertyInfo(Variant::INT, "height", PROPERTY_HINT_RANGE, "1,100,1"), "set_height", "get_height");
-
-ClassDB::bind_method(D_METHOD("get_depth"), &Terrain::get_depth);
-ClassDB::bind_method(D_METHOD("set_depth", "depth"), &Terrain::set_depth);
-ADD_PROPERTY(PropertyInfo(Variant::INT, "depth", PROPERTY_HINT_RANGE, "1,16,1"), "set_depth", "get_depth");
-
-ClassDB::bind_method(D_METHOD("get_seed"), &Terrain::get_seed);
-ClassDB::bind_method(D_METHOD("set_seed", "seed"), &Terrain::set_seed);
-ADD_PROPERTY(PropertyInfo(Variant::INT, "seed"), "set_seed", "get_seed");
-
-ClassDB::bind_method(D_METHOD("get_chunk_size"), &Terrain::get_chunk_size);
-ClassDB::bind_method(D_METHOD("set_chunk_size", "size"), &Terrain::set_chunk_size);
-ADD_PROPERTY(PropertyInfo(Variant::INT, "chunk_size", PROPERTY_HINT_RANGE, "8,64,1"), "set_chunk_size", "get_chunk_size");
-
-ClassDB::bind_method(D_METHOD("get_island_radius"), &Terrain::get_island_radius);
-ClassDB::bind_method(D_METHOD("set_island_radius", "radius"), &Terrain::set_island_radius);
-ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "island_radius", PROPERTY_HINT_RANGE, "64,2048,16"), "set_island_radius", "get_island_radius");
-
-ClassDB::bind_method(D_METHOD("get_island_center_x"), &Terrain::get_island_center_x);
-ClassDB::bind_method(D_METHOD("set_island_center_x", "x"), &Terrain::set_island_center_x);
-ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "island_center_x"), "set_island_center_x", "get_island_center_x");
-
-ClassDB::bind_method(D_METHOD("get_island_center_z"), &Terrain::get_island_center_z);
-ClassDB::bind_method(D_METHOD("set_island_center_z", "z"), &Terrain::set_island_center_z);
-ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "island_center_z"), "set_island_center_z", "get_island_center_z");
-
-ClassDB::bind_method(D_METHOD("get_world_metadata_node_path"), &Terrain::get_world_metadata_node_path);
-ClassDB::bind_method(D_METHOD("set_world_metadata_node_path", "path"), &Terrain::set_world_metadata_node_path);
-ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "world_metadata_node_path"), "set_world_metadata_node_path", "get_world_metadata_node_path");
-
-ClassDB::bind_method(D_METHOD("get_world_id"), &Terrain::get_world_id);
-ClassDB::bind_method(D_METHOD("set_world_id", "world_id"), &Terrain::set_world_id);
-ADD_PROPERTY(PropertyInfo(Variant::STRING, "world_id"), "set_world_id", "get_world_id");
-
-ADD_GROUP("Debug", "debug_");
-ClassDB::bind_method(D_METHOD("get_debug_show_debug_tools"), &Terrain::get_debug_show_debug_tools);
-ClassDB::bind_method(D_METHOD("set_debug_show_debug_tools", "show"), &Terrain::set_debug_show_debug_tools);
-ADD_PROPERTY(PropertyInfo(Variant::BOOL, "debug_show_debug_tools"), "set_debug_show_debug_tools", "get_debug_show_debug_tools");
-}
-
-int Terrain::get_width() const { return width; }
+// ---------------------------------------------------------------------------
+// Property getters / setters
+// ---------------------------------------------------------------------------
+int  Terrain::get_width()  const { return width; }
 void Terrain::set_width(int p_width) {
-width = p_width;
-if (is_inside_tree()) {
-regenerate_terrain();
-}
+	width = p_width;
+	if (is_inside_tree() && !streaming_mode) regenerate_terrain();
 }
 
-int Terrain::get_height() const { return height; }
+int  Terrain::get_height() const { return height; }
 void Terrain::set_height(int p_height) {
-height = p_height;
-if (is_inside_tree()) {
-regenerate_terrain();
-}
+	height = p_height;
+	if (is_inside_tree() && !streaming_mode) regenerate_terrain();
 }
 
-int Terrain::get_depth() const { return depth; }
+int  Terrain::get_depth()  const { return depth; }
 void Terrain::set_depth(int p_depth) {
-depth = p_depth;
-if (is_inside_tree()) {
-regenerate_terrain();
-}
+	depth = p_depth;
+	if (is_inside_tree() && !streaming_mode) regenerate_terrain();
 }
 
-int Terrain::get_seed() const { return seed; }
-
+int  Terrain::get_seed()   const { return seed; }
 void Terrain::set_seed(int p_seed) {
 	seed = p_seed;
-	if (is_inside_tree()) {
-		regenerate_terrain();
-	}
+	if (is_inside_tree()) regenerate_terrain();
 }
 
-int Terrain::get_chunk_size() const { return chunk_size; }
+int  Terrain::get_chunk_size() const { return chunk_size; }
 void Terrain::set_chunk_size(int p_size) {
 	chunk_size = p_size;
-	if (is_inside_tree()) {
-		regenerate_terrain();
-	}
+	if (is_inside_tree()) regenerate_terrain();
 }
 
-float Terrain::get_island_radius() const { return island_radius; }
-void Terrain::set_island_radius(float p_radius) {
+float Terrain::get_island_radius()   const { return island_radius; }
+void  Terrain::set_island_radius(float p_radius) {
 	island_radius = p_radius;
-	if (is_inside_tree()) {
-		regenerate_terrain();
-	}
+	if (is_inside_tree()) regenerate_terrain();
 }
 
 float Terrain::get_island_center_x() const { return island_center_x; }
-void Terrain::set_island_center_x(float p_x) {
+void  Terrain::set_island_center_x(float p_x) {
 	island_center_x = p_x;
-	if (is_inside_tree()) {
-		regenerate_terrain();
-	}
+	if (is_inside_tree()) regenerate_terrain();
 }
 
 float Terrain::get_island_center_z() const { return island_center_z; }
-void Terrain::set_island_center_z(float p_z) {
+void  Terrain::set_island_center_z(float p_z) {
 	island_center_z = p_z;
-	if (is_inside_tree()) {
-		regenerate_terrain();
-	}
+	if (is_inside_tree()) regenerate_terrain();
 }
 
 NodePath Terrain::get_world_metadata_node_path() const { return world_metadata_node_path; }
-void Terrain::set_world_metadata_node_path(const NodePath &p_path) {
-world_metadata_node_path = p_path;
-world_metadata_node = get_world_metadata_node();
+void     Terrain::set_world_metadata_node_path(const NodePath& p_path) {
+	world_metadata_node_path = p_path;
+	world_metadata_node = get_world_metadata_node();
 }
 
-String Terrain::get_world_id() const { return world_id; }
-void Terrain::set_world_id(const String &p_world_id) {
-world_id = p_world_id;
-}
+String Terrain::get_world_id()                    const { return world_id; }
+void   Terrain::set_world_id(const String& p_world_id) { world_id = p_world_id; }
 
 bool Terrain::get_debug_show_debug_tools() const { return debug_show_debug_tools; }
 void Terrain::set_debug_show_debug_tools(bool p_show) {
 	debug_show_debug_tools = p_show;
-	for (int i = 0; i < chunks.size(); ++i) {
-		if (chunks[i] != nullptr) {
-			chunks[i]->set_show_normals(p_show);
-		}
+	for (auto& [key, chunk] : chunk_map) {
+		if (chunk != nullptr) chunk->set_show_normals(p_show);
 	}
 }
+
+// Streaming
+bool     Terrain::get_streaming_mode() const { return streaming_mode; }
+void     Terrain::set_streaming_mode(bool p) { streaming_mode = p; }
+
+NodePath Terrain::get_player_path()         const { return player_path; }
+void     Terrain::set_player_path(const NodePath& p) { player_path = p; }
+
+float    Terrain::get_stream_update_threshold() const { return stream_update_threshold; }
+void     Terrain::set_stream_update_threshold(float p) { stream_update_threshold = p; }
+
+float    Terrain::get_lod_0_radius() const { return lod_radii[0]; }
+void     Terrain::set_lod_0_radius(float p) { lod_radii[0] = p; }
+float    Terrain::get_lod_1_radius() const { return lod_radii[1]; }
+void     Terrain::set_lod_1_radius(float p) { lod_radii[1] = p; }
+float    Terrain::get_lod_2_radius() const { return lod_radii[2]; }
+void     Terrain::set_lod_2_radius(float p) { lod_radii[2] = p; }
+float    Terrain::get_lod_3_radius() const { return lod_radii[3]; }
+void     Terrain::set_lod_3_radius(float p) { lod_radii[3] = p; }
+
+int      Terrain::get_stream_height_chunks() const { return stream_height_chunks; }
+void     Terrain::set_stream_height_chunks(int p) { stream_height_chunks = p; }

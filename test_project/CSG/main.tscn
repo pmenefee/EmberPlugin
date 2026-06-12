@@ -34,4 +34,8 @@ current = true
 script = ExtResource("1_ud2ic")
 
 [node name="Player" parent="." unique_id=305323266 instance=ExtResource("3_ud2ic")]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 62.713623, 5.1160984, 3.3928368)
+
+[node name="SpawnPoints" type="Node" parent="." unique_id=1657583126]
+
+[node name="Spawn_Default" type="Marker3D" parent="SpawnPoints" unique_id=805080040]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -185.2475, 0, 45.307373)

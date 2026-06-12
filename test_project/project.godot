@@ -14,8 +14,8 @@ compatibility/default_parent_skeleton_in_mesh_instance_3d=true
 
 [application]
 
-config/name="Test_Project"
-run/main_scene="uid://dd8geotqr77yu"
+config/name="Ember & Stone - Terrain Extention"
+run/main_scene="uid://hn8dh5y3yq6a"
 config/features=PackedStringArray("4.6", "GL Compatibility")
 config/icon="res://icon.svg"
 

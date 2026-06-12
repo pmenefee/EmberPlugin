@@ -1,5 +1,9 @@
 #pragma once
 
+#include <functional>
+#include <vector>
+#include <cstdint>
+
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/node3d.hpp>
@@ -49,6 +53,9 @@ private:
 	int chunk_pos_y = 0;
 	int chunk_pos_z = 0;
 
+	// LOD level: 0 = full resolution, 1+ = progressively coarser
+	int lod_level = 0;
+
 	// Voxel data (stored as 1D array: index = x + y*size_x + z*size_x*size_y)
 	PackedByteArray density_data;   // 0 = air, 255 = solid
 	PackedByteArray material_data;  // Material type for each voxel
@@ -65,9 +72,14 @@ private:
 	Ref<ArrayMesh> build_debug_normals_mesh(const PackedVector3Array &verts, const PackedVector3Array &norms);
 	Color get_material_color(uint8_t material_type) const;
 
-	// Marching Cubes helpers (private)
+	// Mesh extraction helpers — used as density/material callbacks by Transvoxel extractor
 	float get_density_extended(int x, int y, int z) const;
 	uint8_t get_dominant_material(int x, int y, int z) const;
+
+	// World-space density callback for cross-LOD boundary queries.
+	// Set by Terrain after chunk creation. Called by get_density_extended when the
+	// face neighbour in a given direction is NULL (LOD transition boundary).
+	std::function<float(float, float, float)> cross_lod_fn;
 
 	// Debug visualization
 	MeshInstance3D *debug_mesh = nullptr;
@@ -93,9 +105,24 @@ public:
 	void initialize_with_noise_and_island(int seed, float island_radius, float island_center_x, float island_center_z);
 	void rebuild_mesh();
 
+	// LOD level
+	int  get_lod_level() const;
+	void set_lod_level(int l);
+
+	// Thread-safe noise computation into raw buffers (no Godot types).
+	// Call from worker threads; pass results to set_density_data / set_material_data on the main thread.
+	static void compute_noise_data(
+		int cx, int cy, int cz, int chunk_size,
+		int seed, float island_radius,
+		float island_center_x, float island_center_z,
+		std::vector<uint8_t>& out_density,
+		std::vector<uint8_t>& out_material,
+		float voxel_scale = 1.0f);
+
 	// Neighbor management for inter-chunk culling
-	void set_neighbor(NeighborDirection direction, Chunk *neighbor);
-	bool is_neighbor_solid(int nx, int ny, int nz) const;
+	void    set_neighbor(NeighborDirection direction, Chunk *neighbor);
+	Chunk*  get_neighbor(NeighborDirection direction) const;
+	bool    is_neighbor_solid(int nx, int ny, int nz) const;
 
 	// Voxel data access
 	uint8_t get_density(int x, int y, int z) const;
@@ -132,4 +159,11 @@ public:
 
 	bool get_show_normals() const;
 	void set_show_normals(bool p_show);
+
+	// Cross-LOD density callback — set by Terrain after chunk creation.
+	void set_cross_lod_fn(std::function<float(float, float, float)> fn);
+
+	// LOD mesh merging — Terrain calls these when assembling the merged mesh.
+	Array get_surface_arrays() const;
+	void  set_mesh_visible(bool visible);
 };

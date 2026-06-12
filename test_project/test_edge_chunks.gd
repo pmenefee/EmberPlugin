@@ -1,9 +1,30 @@
 extends Node3D
 
-# Edge chunk rendering verification test
+@onready var spawn_manager: Node = $SpawnPoints
+@onready var player: Node3D = $Player
+@onready var terrain: Terrain = $Terrain
 
 func _ready():
 	print("=== Edge Chunk Rendering Test ===\n")
+	# Wait for async terrain generation to complete before spawning the player.
+	# terrain_ready fires after all chunks are meshed and collision is built.
+	terrain.terrain_ready.connect(_on_terrain_ready)
+
+func _on_terrain_ready():
+	print("test_edge_chunks: terrain_ready received — waiting one physics frame for collision registration")
+	await get_tree().physics_frame
+	print("test_edge_chunks: spawning player")
+
+	# Wire the deform tool to the terrain node.  Both live in main.tscn now so
+	# this reference serialises, but set it here as a reliable fallback.
+	var deform_tool := player.get_node_or_null("TerrainDeformationTool")
+	if deform_tool and deform_tool.get("terrain") == null:
+		deform_tool.set("terrain", terrain)
+
+	if spawn_manager and spawn_manager.has_method("get_spawn"):
+		player.global_transform = spawn_manager.get_spawn("Spawn_Default")
+	else:
+		push_error("SpawnManager script not loaded on SpawnPoints node — check res://spawn_manager.gd")
 
 	# Create a single isolated chunk - all faces should be exterior
 	var edge_chunk = Terrain.new()

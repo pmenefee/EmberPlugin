@@ -3949,3 +3949,27 @@ shape = SubResource("BoxShape3D_ulp21")
 transform = Transform3D(1, 0, 0, 0, 0.22717766, 0, 0, 0, 1, 0, 0.008916825, 0)
 mesh = SubResource("BoxMesh_3c3w1")
 skeleton = NodePath("../..")
+
+[node name="HUD" type="Control" parent="." unique_id=1263523720]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="CanvasLayer" type="CanvasLayer" parent="HUD" unique_id=733680577]
+
+[node name="VBoxContainer" type="VBoxContainer" parent="HUD/CanvasLayer" unique_id=1544293174]
+offset_right = 40.0
+offset_bottom = 40.0
+
+[node name="HBoxContainer" type="HBoxContainer" parent="HUD/CanvasLayer/VBoxContainer" unique_id=788975824]
+layout_mode = 2
+
+[node name="FPSlabel" type="Label" parent="HUD/CanvasLayer/VBoxContainer/HBoxContainer" unique_id=1625755371]
+layout_mode = 2
+text = "FPS: "
+
+[node name="FPScount" type="Label" parent="HUD/CanvasLayer/VBoxContainer/HBoxContainer" unique_id=1137572642]
+layout_mode = 2

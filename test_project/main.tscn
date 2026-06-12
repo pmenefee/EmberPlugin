@@ -2,6 +2,9 @@
 
 [ext_resource type="Script" uid="uid://cff4q2t8ursdy" path="res://test_edge_chunks.gd" id="1_ig7tw"]
 [ext_resource type="PackedScene" uid="uid://b7ct61htaxcj4" path="res://player/Player.tscn" id="2_0xm2m"]
+[ext_resource type="Script" uid="uid://cd5yfvsa2phu2" path="res://spawn_manager.gd" id="3_spawn"]
+[ext_resource type="Script" uid="uid://coawn272wevw" path="res://terrain_deform_tool.gd" id="4_1bvp3"]
+[ext_resource type="Script" uid="uid://buc45cmrb5qgw" path="res://chunk_debug.gd" id="5_lquwl"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_ig7tw"]
 sky_horizon_color = Color(0.66224277, 0.6717428, 0.6867428, 1)
@@ -33,7 +36,23 @@ height = 4
 depth = 4
 seed = 1232
 island_radius = 64.0
-debug_show_debug_tools = true
+island_center_x = 32.0
+island_center_z = 32.0
+streaming_mode = true
+player_path = NodePath("../Player")
+
+[node name="SpawnPoints" type="Node3D" parent="." unique_id=111111001]
+script = ExtResource("3_spawn")
+
+[node name="Spawn_Default" type="Marker3D" parent="SpawnPoints" unique_id=111111002]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 32, 200, 32)
 
 [node name="Player" parent="." unique_id=305323266 instance=ExtResource("2_0xm2m")]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 23.439415, 43.518486, 33.97569)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 28.822327)
+
+[node name="TerrainDeformationTool" type="Node3D" parent="Player" unique_id=2062432037 node_paths=PackedStringArray("terrain")]
+script = ExtResource("4_1bvp3")
+terrain = NodePath("../../Terrain")
+
+[node name="DebugTools" type="Node3D" parent="Player" unique_id=1994067640]
+script = ExtResource("5_lquwl")

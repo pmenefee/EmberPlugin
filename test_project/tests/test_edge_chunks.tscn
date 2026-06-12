@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://d0ou7edx0c7e3"]
+
+[ext_resource type="Script" uid="uid://cff4q2t8ursdy" path="res://test_edge_chunks.gd" id="1_41e68"]
+
+[node name="TestEdgeChunks" type="Node2D" unique_id=41582489]
+script = ExtResource("1_41e68")

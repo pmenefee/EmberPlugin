@@ -1,0 +1,26 @@
+Investigate proformate solutions for the terrain that will allow us to scale to square kilometers.
+
+Goal: Design a scalible terrain solution that will allow runtime deformation and can scale to tens of square kilometers.
+
+Your Process:
+1. Inspect the exsisting codebase, classes, and prompts for work already completed.
+2. Ask clarifying questions if intent is unclear.
+3. Produce an implementation plan.
+
+Include in implementation document:
+- Current-state audit
+- Developer / Game designer implementation inside the Godot Editor.
+- Terrain deformation by the player at runtime.
+	- Method A: The player adjusts the height of the corners of the cell in which they occupy.  Wurm online utilizes this method.
+	- Method B: The player can remove parts of the cell via CSG.
+- The terrain should be a single mesh as much as possible.  
+- Cells nearest the player should be CSG meshes.
+- Plan how the player will determine where they can dig or apply soil (volume) to the terrain.
+
+Features:
+- resource nodes and viens.
+- Resource nodes of varying size and shape.  (1-10 units)
+- Each resource type needs it's own material.
+- Nodes exist within the terrain.
+- If the resource node reaches the surface it may extend beyond the surface.
+- Each chunk should have at least one resource node.

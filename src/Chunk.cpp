@@ -9,10 +9,12 @@
 //   - debug_mesh    : MeshInstance3D   (optional per-triangle normal arrows)
 
 #include "Chunk.hpp"
+#include "world/resources/MaterialRegistry.hpp"
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/print_string.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <cmath>
+#include "transvoxel/Transvoxel.hpp"
 
 using namespace godot;
 
@@ -21,8 +23,6 @@ using namespace godot;
 // ---------------------------------------------------------------------------
 
 void Chunk::_ready() {
-	print_line("Chunk initialized at position (", chunk_pos_x, ", ", chunk_pos_y, ", ", chunk_pos_z, ")");
-
 	// Build the StaticBody3D → CollisionShape3D hierarchy that physics needs.
 	// These nodes must exist before generate_chunk_mesh() is called.
 	collision_body = memnew(StaticBody3D);
@@ -33,12 +33,13 @@ void Chunk::_ready() {
 	collision_shape->set_name("CollisionShape");
 	collision_body->add_child(collision_shape);
 
-	// Default standalone initialisation (used when a Chunk is placed directly
-	// in a scene without going through the Terrain node).
-	initialize_with_noise(12345);
-	rebuild_mesh();
-
-	print_line("Chunk mesh and collision generated with ", density_data.size(), " voxels");
+	// Auto-initialise only when placed standalone (no data pre-loaded by Terrain).
+	// When Terrain sets density/material before add_child(), skip the default fill
+	// so we don't overwrite the async-computed voxel data.
+	if (density_data.size() == 0) {
+		initialize_with_noise(12345);
+		rebuild_mesh();
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +176,14 @@ void Chunk::set_neighbor(NeighborDirection direction, Chunk *neighbor) {
 	}
 }
 
+Chunk* Chunk::get_neighbor(NeighborDirection direction) const {
+	if (direction >= 0 && direction < 6) return neighbors[direction];
+	return nullptr;
+}
+
+int  Chunk::get_lod_level() const { return lod_level; }
+void Chunk::set_lod_level(int l)  { lod_level = l; }
+
 // Returns true if the voxel at (nx, ny, nz) — which may lie in an adjacent
 // chunk — is solid.  Used by the old face-builder; kept for compatibility.
 bool Chunk::is_neighbor_solid(int nx, int ny, int nz) const {
@@ -290,341 +299,7 @@ void Chunk::generate_chunk_mesh() {
 }
 
 // ---------------------------------------------------------------------------
-// Marching Cubes lookup tables  (Lorensen & Cline, 1987)
-//
-// Corner layout for a unit cell at grid position (x, y, z):
-//
-//     7 -------- 6
-//    /|          /|     y
-//   / |         / |     |
-//  4 -------- 5   |     +-- x
-//  |   3 ----|-- 2      /
-//  |  /      |  /      z
-//  | /       | /
-//  0 -------- 1
-//
-//  Corner offsets  (cx, cy, cz):
-//    0=(0,0,0)  1=(1,0,0)  2=(1,0,1)  3=(0,0,1)
-//    4=(0,1,0)  5=(1,1,0)  6=(1,1,1)  7=(0,1,1)
-//
-//  Edges connect adjacent corners:
-//    0: 0-1   1: 1-2   2: 2-3   3: 3-0   (bottom ring)
-//    4: 4-5   5: 5-6   6: 6-7   7: 7-4   (top ring)
-//    8: 0-4   9: 1-5  10: 2-6  11: 3-7   (vertical pillars)
-//
-//  Convention: a cube-index bit is SET when that corner's density > iso
-//  (i.e., that corner is SOLID).  This is the complement of the original
-//  Lorensen & Cline paper, which marks corners below the isovalue.
-//
-// ---------------------------------------------------------------------------
-
-// mc_edge_table[cube_idx]: 12-bit mask — bit e is set when edge e is crossed
-// by the isosurface for this corner configuration.
-static const int mc_edge_table[256] = {
-	0x000,0x109,0x203,0x30a,0x406,0x50f,0x605,0x70c,
-	0x80c,0x905,0xa0f,0xb06,0xc0a,0xd03,0xe09,0xf00,
-	0x190,0x099,0x393,0x29a,0x596,0x49f,0x795,0x69c,
-	0x99c,0x895,0xb9f,0xa96,0xd9a,0xc93,0xf99,0xe90,
-	0x230,0x339,0x033,0x13a,0x636,0x73f,0x435,0x53c,
-	0xa3c,0xb35,0x83f,0x936,0xe3a,0xf33,0xc39,0xd30,
-	0x3a0,0x2a9,0x1a3,0x0aa,0x7a6,0x6af,0x5a5,0x4ac,
-	0xbac,0xaa5,0x9af,0x8a6,0xfaa,0xea3,0xda9,0xca0,
-	0x460,0x569,0x663,0x76a,0x066,0x16f,0x265,0x36c,
-	0xc6c,0xd65,0xe6f,0xf66,0x86a,0x963,0xa69,0xb60,
-	0x5f0,0x4f9,0x7f3,0x6fa,0x1f6,0x0ff,0x3f5,0x2fc,
-	0xdfc,0xcf5,0xfff,0xef6,0x9fa,0x8f3,0xbf9,0xaf0,
-	0x650,0x759,0x453,0x55a,0x256,0x35f,0x055,0x15c,
-	0xe5c,0xf55,0xc5f,0xd56,0xa5a,0xb53,0x859,0x950,
-	0x7c0,0x6c9,0x5c3,0x4ca,0x3c6,0x2cf,0x1c5,0x0cc,
-	0xfcc,0xec5,0xdcf,0xcc6,0xbca,0xac3,0x9c9,0x8c0,
-	0x8c0,0x9c9,0xac3,0xbca,0xcc6,0xdcf,0xec5,0xfcc,
-	0x0cc,0x1c5,0x2cf,0x3c6,0x4ca,0x5c3,0x6c9,0x7c0,
-	0x950,0x859,0xb53,0xa5a,0xd56,0xc5f,0xf55,0xe5c,
-	0x15c,0x055,0x35f,0x256,0x55a,0x453,0x759,0x650,
-	0xaf0,0xbf9,0x8f3,0x9fa,0xef6,0xfff,0xcf5,0xdfc,
-	0x2fc,0x3f5,0x0ff,0x1f6,0x6fa,0x7f3,0x4f9,0x5f0,
-	0xb60,0xa69,0x963,0x86a,0xf66,0xe6f,0xd65,0xc6c,
-	0x36c,0x265,0x16f,0x066,0x76a,0x663,0x569,0x460,
-	0xca0,0xda9,0xea3,0xfaa,0x8a6,0x9af,0xaa5,0xbac,
-	0x4ac,0x5a5,0x6af,0x7a6,0x0aa,0x1a3,0x2a9,0x3a0,
-	0xd30,0xc39,0xf33,0xe3a,0x936,0x83f,0xb35,0xa3c,
-	0x53c,0x435,0x73f,0x636,0x13a,0x033,0x339,0x230,
-	0xe90,0xf99,0xc93,0xd9a,0xa96,0xb9f,0x895,0x99c,
-	0x69c,0x795,0x49f,0x596,0x29a,0x393,0x099,0x190,
-	0xf00,0xe09,0xd03,0xc0a,0xb06,0xa0f,0x905,0x80c,
-	0x70c,0x605,0x50f,0x406,0x30a,0x203,0x109,0x000
-};
-
-// mc_tri_table[cube_idx]: up to 5 triangles encoded as edge-index triples,
-// terminated by -1.  Each group of three values (e0, e1, e2) names the three
-// cut edges whose interpolated midpoints form one triangle.
-// Winding convention: the triangles are wound so that after the code reverses
-// the vertex order (v0,v2,v1) the stored face normal points OUTWARD (toward air).
-static const int mc_tri_table[256][16] = {
-	{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,1,9,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,8,3,9,8,1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,3,1,2,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{9,2,10,0,2,9,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{2,8,3,2,10,8,10,9,8,-1,-1,-1,-1,-1,-1,-1},
-	{3,11,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,11,2,8,11,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,9,0,2,3,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,11,2,1,9,11,9,8,11,-1,-1,-1,-1,-1,-1,-1},
-	{3,10,1,11,10,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,10,1,0,8,10,8,11,10,-1,-1,-1,-1,-1,-1,-1},
-	{3,9,0,3,11,9,11,10,9,-1,-1,-1,-1,-1,-1,-1},
-	{9,8,10,10,8,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,7,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,3,0,7,3,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,1,9,8,4,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,1,9,4,7,1,7,3,1,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,10,8,4,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{3,4,7,3,0,4,1,2,10,-1,-1,-1,-1,-1,-1,-1},
-	{9,2,10,9,0,2,8,4,7,-1,-1,-1,-1,-1,-1,-1},
-	{2,10,9,2,9,7,2,7,3,7,9,4,-1,-1,-1,-1},
-	{8,4,7,3,11,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{11,4,7,11,2,4,2,0,4,-1,-1,-1,-1,-1,-1,-1},
-	{9,0,1,8,4,7,2,3,11,-1,-1,-1,-1,-1,-1,-1},
-	{4,7,11,9,4,11,9,11,2,9,2,1,-1,-1,-1,-1},
-	{3,10,1,3,11,10,7,8,4,-1,-1,-1,-1,-1,-1,-1},
-	{1,11,10,1,4,11,1,0,4,7,11,4,-1,-1,-1,-1},
-	{4,7,8,9,0,11,9,11,10,11,0,3,-1,-1,-1,-1},
-	{4,7,11,4,11,9,9,11,10,-1,-1,-1,-1,-1,-1,-1},
-	{9,5,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{9,5,4,0,8,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,5,4,1,5,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{8,5,4,8,3,5,3,1,5,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,10,9,5,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{3,0,8,1,2,10,4,9,5,-1,-1,-1,-1,-1,-1,-1},
-	{5,2,10,5,4,2,4,0,2,-1,-1,-1,-1,-1,-1,-1},
-	{2,10,5,3,2,5,3,5,4,3,4,8,-1,-1,-1,-1},
-	{9,5,4,2,3,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,11,2,0,8,11,4,9,5,-1,-1,-1,-1,-1,-1,-1},
-	{0,5,4,0,1,5,2,3,11,-1,-1,-1,-1,-1,-1,-1},
-	{2,1,5,2,5,8,2,8,11,4,8,5,-1,-1,-1,-1},
-	{10,3,11,10,1,3,9,5,4,-1,-1,-1,-1,-1,-1,-1},
-	{4,9,5,0,8,1,8,10,1,8,11,10,-1,-1,-1,-1},
-	{5,4,0,5,0,11,5,11,10,11,0,3,-1,-1,-1,-1},
-	{5,4,8,5,8,10,10,8,11,-1,-1,-1,-1,-1,-1,-1},
-	{9,7,8,5,7,9,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{9,3,0,9,5,3,5,7,3,-1,-1,-1,-1,-1,-1,-1},
-	{0,7,8,0,1,7,1,5,7,-1,-1,-1,-1,-1,-1,-1},
-	{1,5,3,3,5,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{9,7,8,9,5,7,10,1,2,-1,-1,-1,-1,-1,-1,-1},
-	{10,1,2,9,5,0,5,3,0,5,7,3,-1,-1,-1,-1},
-	{8,0,2,8,2,5,8,5,7,10,5,2,-1,-1,-1,-1},
-	{2,10,5,2,5,3,3,5,7,-1,-1,-1,-1,-1,-1,-1},
-	{7,9,5,7,8,9,3,11,2,-1,-1,-1,-1,-1,-1,-1},
-	{9,5,7,9,7,2,9,2,0,2,7,11,-1,-1,-1,-1},
-	{2,3,11,0,1,8,1,7,8,1,5,7,-1,-1,-1,-1},
-	{11,2,1,11,1,7,7,1,5,-1,-1,-1,-1,-1,-1,-1},
-	{9,5,8,8,5,7,10,1,3,10,3,11,-1,-1,-1,-1},
-	{5,7,0,5,0,9,7,11,0,1,0,10,11,10,0,-1},
-	{11,10,0,11,0,3,10,5,0,8,0,7,5,7,0,-1},
-	{11,10,5,7,11,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{10,6,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,3,5,10,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{9,0,1,5,10,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,8,3,1,9,8,5,10,6,-1,-1,-1,-1,-1,-1,-1},
-	{1,6,5,2,6,1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,6,5,1,2,6,3,0,8,-1,-1,-1,-1,-1,-1,-1},
-	{9,6,5,9,0,6,0,2,6,-1,-1,-1,-1,-1,-1,-1},
-	{5,9,8,5,8,2,5,2,6,3,2,8,-1,-1,-1,-1},
-	{2,3,11,10,6,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{11,0,8,11,2,0,10,6,5,-1,-1,-1,-1,-1,-1,-1},
-	{0,1,9,2,3,11,5,10,6,-1,-1,-1,-1,-1,-1,-1},
-	{5,10,6,1,9,2,9,11,2,9,8,11,-1,-1,-1,-1},
-	{6,3,11,6,5,3,5,1,3,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,11,0,11,5,0,5,1,5,11,6,-1,-1,-1,-1},
-	{3,11,6,0,3,6,0,6,5,0,5,9,-1,-1,-1,-1},
-	{6,5,9,6,9,11,11,9,8,-1,-1,-1,-1,-1,-1,-1},
-	{5,10,6,4,7,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,3,0,4,7,3,6,5,10,-1,-1,-1,-1,-1,-1,-1},
-	{1,9,0,5,10,6,8,4,7,-1,-1,-1,-1,-1,-1,-1},
-	{10,6,5,1,9,7,1,7,3,7,9,4,-1,-1,-1,-1},
-	{6,1,2,6,5,1,4,7,8,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,5,5,2,6,3,0,4,3,4,7,-1,-1,-1,-1},
-	{8,4,7,9,0,5,0,6,5,0,2,6,-1,-1,-1,-1},
-	{7,3,9,7,9,4,3,2,9,5,9,6,2,6,9,-1},
-	{3,11,2,7,8,4,10,6,5,-1,-1,-1,-1,-1,-1,-1},
-	{5,10,6,4,7,2,4,2,0,2,7,11,-1,-1,-1,-1},
-	{0,1,9,4,7,8,2,3,11,5,10,6,-1,-1,-1,-1},
-	{9,2,1,9,11,2,9,4,11,7,11,4,5,10,6,-1},
-	{8,4,7,3,11,5,3,5,1,5,11,6,-1,-1,-1,-1},
-	{5,1,11,5,11,6,1,0,11,7,11,4,0,4,11,-1},
-	{0,5,9,0,6,5,0,3,6,11,6,3,8,4,7,-1},
-	{6,5,9,6,9,11,4,7,9,7,11,9,-1,-1,-1,-1},
-	{10,4,9,6,4,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,10,6,4,9,10,0,8,3,-1,-1,-1,-1,-1,-1,-1},
-	{10,0,1,10,6,0,6,4,0,-1,-1,-1,-1,-1,-1,-1},
-	{8,3,1,8,1,6,8,6,4,6,1,10,-1,-1,-1,-1},
-	{1,4,9,1,2,4,2,6,4,-1,-1,-1,-1,-1,-1,-1},
-	{3,0,8,1,2,9,2,4,9,2,6,4,-1,-1,-1,-1},
-	{0,2,4,4,2,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{8,3,2,8,2,4,4,2,6,-1,-1,-1,-1,-1,-1,-1},
-	{10,4,9,10,6,4,11,2,3,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,2,2,8,11,4,9,10,4,10,6,-1,-1,-1,-1},
-	{3,11,2,0,1,6,0,6,4,6,1,10,-1,-1,-1,-1},
-	{6,4,1,6,1,10,4,8,1,2,1,11,8,11,1,-1},
-	{9,6,4,9,3,6,9,1,3,11,6,3,-1,-1,-1,-1},
-	{8,11,1,8,1,0,11,6,1,9,1,4,6,4,1,-1},
-	{3,11,6,3,6,0,0,6,4,-1,-1,-1,-1,-1,-1,-1},
-	{6,4,8,11,6,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{7,10,6,7,8,10,8,9,10,-1,-1,-1,-1,-1,-1,-1},
-	{0,7,3,0,10,7,0,9,10,6,7,10,-1,-1,-1,-1},
-	{10,6,7,1,10,7,1,7,8,1,8,0,-1,-1,-1,-1},
-	{10,6,7,10,7,1,1,7,3,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,6,1,6,8,1,8,9,8,6,7,-1,-1,-1,-1},
-	{2,6,9,2,9,1,6,7,9,0,9,3,7,3,9,-1},
-	{7,8,0,7,0,6,6,0,2,-1,-1,-1,-1,-1,-1,-1},
-	{7,3,2,6,7,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{2,3,11,10,6,8,10,8,9,8,6,7,-1,-1,-1,-1},
-	{2,0,7,2,7,11,0,9,7,6,7,10,9,10,7,-1},
-	{1,8,0,1,7,8,1,10,7,6,7,10,2,3,11,-1},
-	{11,2,1,11,1,7,10,6,1,6,7,1,-1,-1,-1,-1},
-	{8,9,6,8,6,7,9,1,6,11,6,3,1,3,6,-1},
-	{0,9,1,11,6,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{7,8,0,7,0,6,3,11,0,11,6,0,-1,-1,-1,-1},
-	{7,11,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{7,6,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{3,0,8,11,7,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,1,9,11,7,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{8,1,9,8,3,1,11,7,6,-1,-1,-1,-1,-1,-1,-1},
-	{10,1,2,6,11,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,10,3,0,8,6,11,7,-1,-1,-1,-1,-1,-1,-1},
-	{2,9,0,2,10,9,6,11,7,-1,-1,-1,-1,-1,-1,-1},
-	{6,11,7,2,10,3,10,8,3,10,9,8,-1,-1,-1,-1},
-	{7,2,3,6,2,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{7,0,8,7,6,0,6,2,0,-1,-1,-1,-1,-1,-1,-1},
-	{2,7,6,2,3,7,0,1,9,-1,-1,-1,-1,-1,-1,-1},
-	{1,6,2,1,8,6,1,9,8,8,7,6,-1,-1,-1,-1},
-	{10,7,6,10,1,7,1,3,7,-1,-1,-1,-1,-1,-1,-1},
-	{10,7,6,1,7,10,1,8,7,1,0,8,-1,-1,-1,-1},
-	{0,3,7,0,7,10,0,10,9,6,10,7,-1,-1,-1,-1},
-	{7,6,10,7,10,8,8,10,9,-1,-1,-1,-1,-1,-1,-1},
-	{6,8,4,11,8,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{3,6,11,3,0,6,0,4,6,-1,-1,-1,-1,-1,-1,-1},
-	{8,6,11,8,4,6,9,0,1,-1,-1,-1,-1,-1,-1,-1},
-	{9,4,6,9,6,3,9,3,1,11,3,6,-1,-1,-1,-1},
-	{6,8,4,6,11,8,2,10,1,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,10,3,0,11,0,6,11,0,4,6,-1,-1,-1,-1},
-	{4,11,8,4,6,11,0,2,9,2,10,9,-1,-1,-1,-1},
-	{10,9,3,10,3,2,9,4,3,11,3,6,4,6,3,-1},
-	{8,2,3,8,4,2,4,6,2,-1,-1,-1,-1,-1,-1,-1},
-	{0,4,2,4,6,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,9,0,2,3,4,2,4,6,4,3,8,-1,-1,-1,-1},
-	{1,9,4,1,4,2,2,4,6,-1,-1,-1,-1,-1,-1,-1},
-	{8,1,3,8,6,1,8,4,6,6,10,1,-1,-1,-1,-1},
-	{10,1,0,10,0,6,6,0,4,-1,-1,-1,-1,-1,-1,-1},
-	{4,6,3,4,3,8,6,10,3,0,3,9,10,9,3,-1},
-	{10,9,4,6,10,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,9,5,7,6,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,3,4,9,5,11,7,6,-1,-1,-1,-1,-1,-1,-1},
-	{5,0,1,5,4,0,7,6,11,-1,-1,-1,-1,-1,-1,-1},
-	{11,7,6,8,3,4,3,5,4,3,1,5,-1,-1,-1,-1},
-	{9,5,4,10,1,2,7,6,11,-1,-1,-1,-1,-1,-1,-1},
-	{6,11,7,1,2,10,0,8,3,4,9,5,-1,-1,-1,-1},
-	{7,6,11,5,4,10,4,2,10,4,0,2,-1,-1,-1,-1},
-	{3,4,8,3,5,4,3,2,5,10,5,2,11,7,6,-1},
-	{7,2,3,7,6,2,5,4,9,-1,-1,-1,-1,-1,-1,-1},
-	{9,5,4,0,8,6,0,6,2,6,8,7,-1,-1,-1,-1},
-	{3,6,2,3,7,6,1,5,0,5,4,0,-1,-1,-1,-1},
-	{6,2,8,6,8,7,2,1,8,4,8,5,1,5,8,-1},
-	{9,5,4,10,1,6,1,7,6,1,3,7,-1,-1,-1,-1},
-	{1,6,10,1,7,6,1,0,7,8,7,0,9,5,4,-1},
-	{4,0,10,4,10,5,0,3,10,6,10,7,3,7,10,-1},
-	{7,6,10,7,10,8,5,4,10,4,8,10,-1,-1,-1,-1},
-	{6,9,5,6,11,9,11,8,9,-1,-1,-1,-1,-1,-1,-1},
-	{3,6,11,0,6,3,0,5,6,0,9,5,-1,-1,-1,-1},
-	{0,11,8,0,5,11,0,1,5,5,6,11,-1,-1,-1,-1},
-	{6,11,3,6,3,5,5,3,1,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,10,9,5,11,9,11,8,11,5,6,-1,-1,-1,-1},
-	{0,11,3,0,6,11,0,9,6,5,6,9,1,2,10,-1},
-	{11,8,5,11,5,6,8,0,5,10,5,2,0,2,5,-1},
-	{6,11,3,6,3,5,2,10,3,10,5,3,-1,-1,-1,-1},
-	{5,8,9,5,2,8,5,6,2,3,8,2,-1,-1,-1,-1},
-	{9,5,6,9,6,0,0,6,2,-1,-1,-1,-1,-1,-1,-1},
-	{1,5,8,1,8,0,5,6,8,3,8,2,6,2,8,-1},
-	{1,5,6,2,1,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,3,6,1,6,10,3,8,6,5,6,9,8,9,6,-1},
-	{10,1,0,10,0,6,9,5,0,5,6,0,-1,-1,-1,-1},
-	{0,3,8,5,6,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{10,5,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{11,5,10,7,5,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{11,5,10,11,7,5,8,3,0,-1,-1,-1,-1,-1,-1,-1},
-	{5,11,7,5,10,11,1,9,0,-1,-1,-1,-1,-1,-1,-1},
-	{10,7,5,10,11,7,9,8,1,8,3,1,-1,-1,-1,-1},
-	{11,1,2,11,7,1,7,5,1,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,3,1,2,7,1,7,5,7,2,11,-1,-1,-1,-1},
-	{9,7,5,9,2,7,9,0,2,2,11,7,-1,-1,-1,-1},
-	{7,5,2,7,2,11,5,9,2,3,2,8,9,8,2,-1},
-	{2,5,10,2,3,5,3,7,5,-1,-1,-1,-1,-1,-1,-1},
-	{8,2,0,8,5,2,8,7,5,10,2,5,-1,-1,-1,-1},
-	{9,0,1,2,3,10,3,5,10,3,7,5,-1,-1,-1,-1},
-	// config 203 (0xCB): solid corners 0,1,3,6,7 — cut edges 1,2,5,7,8,9,10
-	// 7-sided polygon fan-triangulated from edge 8.
-	{8,7,5,8,5,10,8,10,2,8,2,1,8,1,9,-1},
-	// config 204 (0xCC): solid corners 2,3,6,7 (z=1 slab) — cut edges 1,3,5,7
-	// Rectangle at z≈0.5 split into two triangles.
-	{3,5,1,7,5,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,7,0,7,1,1,7,5,-1,-1,-1,-1,-1,-1,-1},
-	{9,0,3,9,3,5,5,3,7,-1,-1,-1,-1,-1,-1,-1},
-	{9,8,7,5,9,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{5,8,4,5,10,8,10,11,8,-1,-1,-1,-1,-1,-1,-1},
-	{5,0,4,5,11,0,5,10,11,11,3,0,-1,-1,-1,-1},
-	{0,1,9,8,4,10,8,10,11,10,4,5,-1,-1,-1,-1},
-	{10,11,4,10,4,5,11,3,4,9,4,1,3,1,4,-1},
-	{2,5,1,2,8,5,2,11,8,4,5,8,-1,-1,-1,-1},
-	{0,4,11,0,11,3,4,5,11,2,11,1,5,1,11,-1},
-	{0,2,5,0,5,9,2,11,5,4,5,8,11,8,5,-1},
-	{9,4,5,2,11,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{2,5,10,3,5,2,3,4,5,3,8,4,-1,-1,-1,-1},
-	{5,10,2,5,2,4,4,2,0,-1,-1,-1,-1,-1,-1,-1},
-	{3,10,2,3,5,10,3,8,5,4,5,8,0,1,9,-1},
-	{5,10,2,5,2,4,1,9,2,9,4,2,-1,-1,-1,-1},
-	{8,4,5,8,5,3,3,5,1,-1,-1,-1,-1,-1,-1,-1},
-	{0,4,5,1,0,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{8,4,5,8,5,3,9,0,5,0,3,5,-1,-1,-1,-1},
-	{9,4,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,11,7,4,9,11,9,10,11,-1,-1,-1,-1,-1,-1,-1},
-	{0,8,3,4,9,7,9,11,7,9,10,11,-1,-1,-1,-1},
-	{1,10,11,1,11,4,1,4,0,7,4,11,-1,-1,-1,-1},
-	{3,1,4,3,4,8,1,10,4,7,4,11,10,11,4,-1},
-	{4,11,7,9,11,4,9,2,11,9,1,2,-1,-1,-1,-1},
-	{9,7,4,9,11,7,9,1,11,2,11,1,0,8,3,-1},
-	{11,7,4,11,4,2,2,4,0,-1,-1,-1,-1,-1,-1,-1},
-	{11,7,4,11,4,2,8,3,4,3,2,4,-1,-1,-1,-1},
-	{2,9,10,2,7,9,2,3,7,7,4,9,-1,-1,-1,-1},
-	{9,10,7,9,7,4,10,2,7,8,7,0,2,0,7,-1},
-	{3,7,10,3,10,2,7,4,10,1,10,0,4,0,10,-1},
-	{1,10,2,8,7,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,9,1,4,1,7,7,1,3,-1,-1,-1,-1,-1,-1,-1},
-	{4,9,1,4,1,7,0,8,1,8,7,1,-1,-1,-1,-1},
-	{4,0,3,7,4,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{4,8,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{9,10,8,10,11,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{3,0,9,3,9,11,11,9,10,-1,-1,-1,-1,-1,-1,-1},
-	{0,1,10,0,10,8,8,10,11,-1,-1,-1,-1,-1,-1,-1},
-	{3,1,10,11,3,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,2,11,1,11,9,9,11,8,-1,-1,-1,-1,-1,-1,-1},
-	{3,0,9,3,9,11,1,2,9,2,11,9,-1,-1,-1,-1},
-	{0,2,11,8,0,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{3,2,11,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{2,3,8,2,8,10,10,8,9,-1,-1,-1,-1,-1,-1,-1},
-	{9,10,2,0,9,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{2,3,8,2,8,10,0,1,8,1,10,8,-1,-1,-1,-1},
-	{1,10,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{1,3,8,9,1,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,9,1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{0,3,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-	{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}
-};
-
-// ---------------------------------------------------------------------------
-// Marching Cubes helpers
+// Mesh extraction helpers (used as callbacks by the Transvoxel extractor)
 // ---------------------------------------------------------------------------
 
 // Returns the density at (x,y,z), transparently crossing chunk boundaries.
@@ -645,39 +320,67 @@ float Chunk::get_density_extended(int x, int y, int z) const {
 		return (float)density_data[get_voxel_index(x, y, z)];
 	}
 
-	bool ox = (x < 0 || x >= chunk_size_x);
-	bool oy = (y < 0 || y >= chunk_size_y);
-	bool oz = (z < 0 || z >= chunk_size_z);
+	// Resolve the first out-of-bounds axis to its face neighbour, then let that
+	// neighbour's get_density_extended handle any remaining OOB axes.  This
+	// correctly propagates edge/corner queries through neighbour chains instead
+	// of clamping — clamping was the root cause of the raised-edge ridge bug:
+	// a corner such as (16, 16, z) was clamped to (15, 15, z) = solid, giving
+	// the wrong isosurface position at chunk seams on flat terrain.
+	//
+	// Priority order: X → Y → Z (arbitrary but consistent; each level reduces
+	// OOB count by 1, so the chain terminates in at most 3 hops).
+	Chunk *nb  = nullptr;
+	int lx = x, ly = y, lz = z;
 
-	if ((int)ox + (int)oy + (int)oz == 1) {
-		// Exactly one axis out of bounds — safe to delegate to the face neighbour.
-		Chunk *nb = nullptr;
-		int lx = x, ly = y, lz = z;
-		if (ox) {
-			if (x < 0) { nb = neighbors[NEIGHBOR_NEG_X]; lx = chunk_size_x + x; }
-			else       { nb = neighbors[NEIGHBOR_POS_X]; lx = x - chunk_size_x; }
-		} else if (oy) {
-			if (y < 0) { nb = neighbors[NEIGHBOR_NEG_Y]; ly = chunk_size_y + y; }
-			else       { nb = neighbors[NEIGHBOR_POS_Y]; ly = y - chunk_size_y; }
-		} else {
-			if (z < 0) { nb = neighbors[NEIGHBOR_NEG_Z]; lz = chunk_size_z + z; }
-			else       { nb = neighbors[NEIGHBOR_POS_Z]; lz = z - chunk_size_z; }
-		}
-		if (nb) return (float)nb->get_density(lx, ly, lz);
+	if (x < 0) {
+		nb = neighbors[NEIGHBOR_NEG_X];
+		lx = chunk_size_x + x;
+	} else if (x >= chunk_size_x) {
+		nb = neighbors[NEIGHBOR_POS_X];
+		lx = x - chunk_size_x;
+	} else if (y < 0) {
+		nb = neighbors[NEIGHBOR_NEG_Y];
+		ly = chunk_size_y + y;
+	} else if (y >= chunk_size_y) {
+		nb = neighbors[NEIGHBOR_POS_Y];
+		ly = y - chunk_size_y;
+	} else if (z < 0) {
+		nb = neighbors[NEIGHBOR_NEG_Z];
+		lz = chunk_size_z + z;
+	} else {
+		nb = neighbors[NEIGHBOR_POS_Z];
+		lz = z - chunk_size_z;
 	}
 
-	// Multi-axis out-of-bounds, or a face-neighbour is missing: clamp to the
-	// nearest interior voxel so no artificial surface is generated at the boundary.
+	if (nb) return nb->get_density_extended(lx, ly, lz);
+
+	// Neighbour missing — at a LOD transition boundary.  Query the Terrain's
+	// world-space sampler so the adjacent LOD band provides the density value
+	// rather than clamping to this chunk's edge voxel (which was the root cause
+	// of ridge artefacts at every LOD boundary on flat terrain).
+	if (cross_lod_fn) {
+		float vs = (float)(1 << lod_level);
+		float wx = (float)(chunk_pos_x * chunk_size_x + x) * vs;
+		float wy = (float)(chunk_pos_y * chunk_size_y + y) * vs;
+		float wz = (float)(chunk_pos_z * chunk_size_z + z) * vs;
+		return cross_lod_fn(wx, wy, wz);
+	}
+
+	// Final fallback (no callback set — e.g. standalone chunk in tests): clamp.
 	int cx = std::max(0, std::min(chunk_size_x - 1, x));
 	int cy = std::max(0, std::min(chunk_size_y - 1, y));
 	int cz = std::max(0, std::min(chunk_size_z - 1, z));
 	return (float)density_data[get_voxel_index(cx, cy, cz)];
 }
 
+void Chunk::set_cross_lod_fn(std::function<float(float, float, float)> fn) {
+	cross_lod_fn = std::move(fn);
+}
+
 // Returns the most common solid material among the 8 corners of the 2×2×2 cell
 // rooted at (x, y, z).  Used to assign vertex colour to Marching Cubes triangles.
 uint8_t Chunk::get_dominant_material(int x, int y, int z) const {
-	int counts[5] = {0, 0, 0, 0, 0};
+	int counts[MaterialID::COUNT] = {};
 	const int dx[8] = {0,1,1,0,0,1,1,0};
 	const int dy[8] = {0,0,0,0,1,1,1,1};
 	const int dz[8] = {0,0,1,1,0,0,1,1};
@@ -688,139 +391,43 @@ uint8_t Chunk::get_dominant_material(int x, int y, int z) const {
 		    cy >= 0 && cy < chunk_size_y &&
 		    cz >= 0 && cz < chunk_size_z) {
 			uint8_t mat = get_material(cx, cy, cz);
-			if (mat < 5) counts[mat]++;
+			if (mat < MaterialID::COUNT) counts[mat]++;
 		}
 	}
 
 	// Find the highest-count material (skip material 0 = air).
 	uint8_t best = 1;
-	for (int m = 1; m < 5; ++m) {
+	for (int m = 1; m < MaterialID::COUNT; ++m) {
 		if (counts[m] > counts[best]) best = (uint8_t)m;
 	}
 	return best;
 }
 
-// Linearly interpolates a point on an edge where the isosurface crosses.
-// Handles degenerate cases where both endpoints have nearly equal density.
-static Vector3 mc_interp(float iso, Vector3 p1, Vector3 p2, float v1, float v2) {
-	if (std::abs(v2 - v1) < 1e-6f) return (p1 + p2) * 0.5f;
-	float t = (iso - v1) / (v2 - v1);
-	t = std::max(0.0f, std::min(1.0f, t));
-	return p1 + t * (p2 - p1);
-}
-
 // ---------------------------------------------------------------------------
-// Marching Cubes mesh builder
+// Mesh builder — delegates to Transvoxel extractor
 // ---------------------------------------------------------------------------
 
-// Extracts a smooth isosurface from density_data using Marching Cubes.
-// Returns a non-indexed ArrayMesh (every 3 vertices = 1 flat-shaded triangle).
-//
-// Winding convention:
-//   Triangles from mc_tri_table are emitted as (v0, v2, v1) — i.e. the second
-//   and third vertices are swapped.  The stored normal is computed as
-//   (v1-v0)×(v2-v0), which — combined with the winding reversal — results in:
-//     • Correct GPU face culling (surface visible from outside/above).
-//     • Stored normals pointing outward toward air (correct for lighting).
 Ref<ArrayMesh> Chunk::build_mesh_from_voxels() {
-	PackedVector3Array vertices;
-	PackedVector3Array normals;
-	PackedColorArray   colors;
+	auto density_fn = [this](int x, int y, int z) -> float {
+		return get_density_extended(x, y, z);
+	};
+	auto material_color_fn = [this](int x, int y, int z) -> Color {
+		return get_material_color(get_dominant_material(x, y, z));
+	};
 
-	const float iso = 127.0f; // density values above this threshold are solid
+	TransvoxelMeshData data = extract_regular_cells(
+		chunk_size_x, chunk_size_y, chunk_size_z,
+		127.0f, density_fn, material_color_fn);
 
-	// Corner offsets within a unit cell — index order matches the cube diagram
-	// in the lookup-table header comment above.
-	static const int cx[8] = {0,1,1,0,0,1,1,0};
-	static const int cy[8] = {0,0,0,0,1,1,1,1};
-	static const int cz[8] = {0,0,1,1,0,0,1,1};
-
-	// Each edge is defined by the indices of its two endpoint corners.
-	static const int edge_v0[12] = {0,1,2,3,4,5,6,7,0,1,2,3};
-	static const int edge_v1[12] = {1,2,3,0,5,6,7,4,4,5,6,7};
-
-	// Iterate every cell.  A cell at (x,y,z) spans corners (x,y,z)→(x+1,y+1,z+1).
-	// Out-of-chunk corners are resolved by get_density_extended().
-	for (int z = 0; z < chunk_size_z; ++z) {
-		for (int y = 0; y < chunk_size_y; ++y) {
-			for (int x = 0; x < chunk_size_x; ++x) {
-
-				// 1. Sample density at all 8 corners.
-				float val[8];
-				for (int i = 0; i < 8; ++i) {
-					val[i] = get_density_extended(x + cx[i], y + cy[i], z + cz[i]);
-				}
-
-				// 2. Build the 8-bit cube configuration index.
-				//    Bit i is set when corner i is solid (density > iso).
-				int cube_idx = 0;
-				for (int i = 0; i < 8; ++i) {
-					if (val[i] > iso) cube_idx |= (1 << i);
-				}
-
-				// Skip degenerate cases: all air or all solid produce no surface.
-				if (cube_idx == 0 || cube_idx == 255) continue;
-
-				int edge_mask = mc_edge_table[cube_idx];
-				if (edge_mask == 0) continue;
-
-				// 3. Compute world-space corner positions.
-				Vector3 cp[8];
-				for (int i = 0; i < 8; ++i) {
-					cp[i] = Vector3((float)(x + cx[i]),
-					                (float)(y + cy[i]),
-					                (float)(z + cz[i]));
-				}
-
-				// 4. Interpolate the surface vertex on each active edge.
-				Vector3 edge_verts[12];
-				for (int e = 0; e < 12; ++e) {
-					if (edge_mask & (1 << e)) {
-						int a = edge_v0[e], b = edge_v1[e];
-						edge_verts[e] = mc_interp(iso, cp[a], cp[b], val[a], val[b]);
-					}
-				}
-
-				// Material colour is taken from the dominant solid corner.
-				Color cell_color = get_material_color(get_dominant_material(x, y, z));
-
-				// 5. Emit triangles specified by the lookup table.
-				//    Vertices are pushed as (v0, v2, v1) to reverse winding so the
-				//    face is front-facing when viewed from outside.  The normal is
-				//    computed before the swap: (v1-v0)×(v2-v0) gives the outward
-				//    direction consistent with that reversed winding.
-				for (int t = 0; mc_tri_table[cube_idx][t] != -1; t += 3) {
-					Vector3 v0 = edge_verts[mc_tri_table[cube_idx][t]];
-					Vector3 v1 = edge_verts[mc_tri_table[cube_idx][t + 1]];
-					Vector3 v2 = edge_verts[mc_tri_table[cube_idx][t + 2]];
-
-					Vector3 normal = (v1 - v0).cross(v2 - v0).normalized();
-
-					vertices.push_back(v0);
-					vertices.push_back(v2); // swapped
-					vertices.push_back(v1); // swapped
-					normals.push_back(normal);
-					normals.push_back(normal);
-					normals.push_back(normal);
-					colors.push_back(cell_color);
-					colors.push_back(cell_color);
-					colors.push_back(cell_color);
-				}
-			}
-		}
-	}
-
-	// Assemble the ArrayMesh.  No index buffer — flat normals require unique
-	// vertices per triangle.
 	Array surface_array;
 	surface_array.resize(Mesh::ARRAY_MAX);
-	surface_array[Mesh::ARRAY_VERTEX] = vertices;
-	surface_array[Mesh::ARRAY_NORMAL] = normals;
-	surface_array[Mesh::ARRAY_COLOR]  = colors;
+	surface_array[Mesh::ARRAY_VERTEX] = data.vertices;
+	surface_array[Mesh::ARRAY_NORMAL] = data.normals;
+	surface_array[Mesh::ARRAY_COLOR]  = data.colors;
 
 	Ref<ArrayMesh> mesh;
 	mesh.instantiate();
-	if (vertices.size() > 0) {
+	if (data.vertices.size() > 0) {
 		mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, surface_array);
 	}
 	return mesh;
@@ -850,10 +457,9 @@ float Chunk::grad(int hash, float x, float y, float z) {
 }
 
 float Chunk::perlin_noise_3d(float x, float y, float z, int seed) {
-	// Rebuild the permutation table whenever the seed changes.
-	// NOTE: The table is static, so this is not thread-safe.
-	static int p[512];
-	static int last_seed = -1;
+	// thread_local gives each worker thread its own table — no lock needed.
+	thread_local int p[512];
+	thread_local int last_seed = -1;
 
 	if (seed != last_seed) {
 		for (int i = 0; i < 256; i++) p[i] = i;
@@ -1019,28 +625,43 @@ void Chunk::initialize_with_noise_and_island(int seed,
 				uint8_t material = 0;
 
 				if (world_y < terrain_height) {
-					density = 255; // solid
+					density = 255;
 
 					float depth = terrain_height - world_y;
 
-					// Layer-based material assignment.
 					if (world_y < 8.0f) {
-						material = 3; // deep stone
+						material = MaterialID::DeepStone;
 					} else if (depth < 1.5f) {
-						material = 1; // surface
+						material = MaterialID::Soil;
 					} else if (depth < 4.0f) {
-						material = 2; // dirt
+						material = MaterialID::Stone;
 					} else {
-						material = 2; // stone (same colour for now)
+						material = MaterialID::Stone;
 					}
 
-					// Sparse ore veins using an independent noise channel.
-					float ore_noise = octave_noise_3d(
-						world_x * 0.08f, world_y * 0.08f, world_z * 0.08f,
-						seed + 2000, 2, 0.5f
-					);
-					if (ore_noise > 0.6f && world_y < terrain_height - 4.0f) {
-						material = 4; // ore deposit
+					// Three-tier ore system: depth determines which ores can spawn.
+					// Each tier uses a distinct noise seed to produce independent veins.
+					int px = (int)(world_x * 31 + world_z * 17);
+					int pz = (int)(world_x * 37 + world_z * 19);
+
+					// Shallow ores (near surface): coal, copper, clay
+					float sn = octave_noise_3d(world_x*0.07f, world_y*0.07f, world_z*0.07f, seed+3000, 2, 0.5f);
+					if (sn > 0.58f && world_y > 24.0f && depth > 1.5f) {
+						const uint8_t shallow[3] = { MaterialID::Coal, MaterialID::Copper, MaterialID::Clay };
+						material = shallow[((unsigned)std::abs(px)) % 3];
+					}
+
+					// Mid-depth ores (Y 8–32): iron, tin
+					float mn = octave_noise_3d(world_x*0.05f, world_y*0.05f, world_z*0.05f, seed+4000, 3, 0.6f);
+					if (mn > 0.60f && world_y >= 8.0f && world_y < 32.0f && depth > 2.0f) {
+						material = (((unsigned)std::abs(px)) % 2 == 0) ? MaterialID::Iron : MaterialID::Tin;
+					}
+
+					// Deep ores (Y < 16): gold, silver, gemstone
+					float dn = octave_noise_3d(world_x*0.04f, world_y*0.04f, world_z*0.04f, seed+5000, 3, 0.6f);
+					if (dn > 0.63f && world_y < 16.0f) {
+						const uint8_t deep[3] = { MaterialID::Gold, MaterialID::Silver, MaterialID::Gemstone };
+						material = deep[((unsigned)std::abs(pz)) % 3];
 					}
 				}
 
@@ -1051,10 +672,111 @@ void Chunk::initialize_with_noise_and_island(int seed,
 	}
 }
 
+// Pure-C++ noise generation — no Godot types — safe to call from worker threads.
+// Fills out_density and out_material with the same algorithm as
+// initialize_with_noise_and_island(), but into std::vector<uint8_t>.
+void Chunk::compute_noise_data(
+		int cx, int cy, int cz, int chunk_size,
+		int seed, float island_radius,
+		float island_center_x, float island_center_z,
+		std::vector<uint8_t>& out_density,
+		std::vector<uint8_t>& out_material,
+		float voxel_scale) {
+
+	int total = chunk_size * chunk_size * chunk_size;
+	out_density.assign(total, 0);
+	out_material.assign(total, 0);
+
+	const float terrain_scale       = 0.01f;
+	const int   terrain_octaves     = 4;
+	const float terrain_persistence = 0.5f;
+	const float base_terrain_height = 32.0f;
+	const float terrain_amplitude   = 24.0f;
+
+	for (int z = 0; z < chunk_size; ++z) {
+		for (int y = 0; y < chunk_size; ++y) {
+			for (int x = 0; x < chunk_size; ++x) {
+				float world_x = (float)(cx * chunk_size + x) * voxel_scale;
+				float world_y = (float)(cy * chunk_size + y) * voxel_scale;
+				float world_z = (float)(cz * chunk_size + z) * voxel_scale;
+
+				float dx = world_x - island_center_x;
+				float dz = world_z - island_center_z;
+				float dist = std::sqrt(dx * dx + dz * dz);
+				float island_mask = island_falloff(dist, island_radius);
+
+				float noise = octave_noise_3d(
+					world_x * terrain_scale, 0.0f, world_z * terrain_scale,
+					seed, terrain_octaves, terrain_persistence);
+
+				float terrain_height = base_terrain_height + noise * terrain_amplitude * island_mask;
+
+				uint8_t density  = 0;
+				uint8_t material = 0;
+
+				if (world_y < terrain_height) {
+					density = 255;
+					float depth = terrain_height - world_y;
+
+					if (world_y < 8.0f) {
+						material = MaterialID::DeepStone;
+					} else if (depth < 1.5f) {
+						material = MaterialID::Soil;
+					} else if (depth < 4.0f) {
+						material = MaterialID::Stone;
+					} else {
+						material = MaterialID::Stone;
+					}
+
+					int px = (int)(world_x * 31 + world_z * 17);
+					int pz = (int)(world_x * 37 + world_z * 19);
+
+					float sn = octave_noise_3d(world_x*0.07f, world_y*0.07f, world_z*0.07f, seed+3000, 2, 0.5f);
+					if (sn > 0.58f && world_y > 24.0f && depth > 1.5f) {
+						const uint8_t shallow[3] = { MaterialID::Coal, MaterialID::Copper, MaterialID::Clay };
+						material = shallow[((unsigned)std::abs(px)) % 3];
+					}
+
+					float mn = octave_noise_3d(world_x*0.05f, world_y*0.05f, world_z*0.05f, seed+4000, 3, 0.6f);
+					if (mn > 0.60f && world_y >= 8.0f && world_y < 32.0f && depth > 2.0f) {
+						material = (((unsigned)std::abs(px)) % 2 == 0) ? MaterialID::Iron : MaterialID::Tin;
+					}
+
+					float dn = octave_noise_3d(world_x*0.04f, world_y*0.04f, world_z*0.04f, seed+5000, 3, 0.6f);
+					if (dn > 0.63f && world_y < 16.0f) {
+						const uint8_t deep[3] = { MaterialID::Gold, MaterialID::Silver, MaterialID::Gemstone };
+						material = deep[((unsigned)std::abs(pz)) % 3];
+					}
+				}
+
+				int idx = x + y * chunk_size + z * chunk_size * chunk_size;
+				out_density[idx]  = density;
+				out_material[idx] = material;
+			}
+		}
+	}
+}
+
 // Public entry point — rebuilds the mesh (and collision shape) from the
 // current density/material data.
 void Chunk::rebuild_mesh() {
 	generate_chunk_mesh();
+}
+
+// Returns the surface arrays (VERTEX, NORMAL, COLOR) from the last rebuild,
+// in chunk local space (vertices 0..chunk_size).  Returns empty Array if no
+// mesh has been built yet.
+Array Chunk::get_surface_arrays() const {
+	if (!chunk_mesh) return Array();
+	Ref<ArrayMesh> m = chunk_mesh->get_mesh();
+	if (m.is_null() || m->get_surface_count() == 0) return Array();
+	return m->surface_get_arrays(0);
+}
+
+// Shows or hides the individual per-chunk MeshInstance3D.  Called by Terrain
+// to hide LOD 2+ chunk meshes in favour of the merged LOD mesh.
+void Chunk::set_mesh_visible(bool visible) {
+	if (chunk_mesh) chunk_mesh->set_visible(visible);
 }
 
 // ---------------------------------------------------------------------------
@@ -1118,16 +840,9 @@ void Chunk::set_use_material_colors(bool p_use) {
 // FLAG_ALBEDO_FROM_VERTEX_COLOR material flag — no texture required.
 Color Chunk::get_material_color(uint8_t material_type) const {
 	if (!use_material_colors) {
-		return Color(0.7f, 0.7f, 0.7f, 1.0f); // uniform grey when colours are disabled
+		return Color(0.7f, 0.7f, 0.7f, 1.0f);
 	}
-	switch (material_type) {
-		case 0:  return Color(0.5f, 0.5f, 0.5f, 1.0f); // air (fallback, should not render)
-		case 1:  return Color(0.6f, 0.4f, 0.2f, 1.0f); // surface — brown
-		case 2:  return Color(0.5f, 0.5f, 0.5f, 1.0f); // stone — grey
-		case 3:  return Color(0.3f, 0.3f, 0.4f, 1.0f); // deep stone — dark blue-grey
-		case 4:  return Color(0.8f, 0.6f, 0.2f, 1.0f); // ore — gold
-		default: return Color(0.7f, 0.7f, 0.7f, 1.0f);
-	}
+	return material_color(material_type);
 }
 
 // ---------------------------------------------------------------------------

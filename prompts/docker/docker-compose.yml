@@ -1,0 +1,17 @@
+services:
+  db:
+    image: postgres:16
+    container_name: ember-postgres
+    environment:
+      POSTGRES_USER: emberdb
+      POSTGRES_PASSWORD: af-SXDffU4cFFAg6
+      POSTGRES_PASSWORD_FILE: ""
+      POSTGRES_DB: ember_and_stone
+    ports:
+      - "5432:5432"
+    volumes:
+          - postgres_data:/var/lib/postgresql/data
+          - ./init.sql:/docker-entrypoint-initdb.d/init.sql  # runs on first start
+
+volumes:
+  postgres_data:
