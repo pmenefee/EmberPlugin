@@ -118,11 +118,6 @@ void Terrain::_ready() {
 
 	start_thread_pool();
 
-	if (streaming_mode && chunk_source == CHUNK_SOURCE_MESH) {
-		UtilityFunctions::push_warning("Terrain: streaming is not supported for the Mesh Source yet; "
-		                               "loading every assigned chunk instead.");
-	}
-
 	if (streaming_active()) {
 		init_streaming();
 	} else {
@@ -204,6 +199,13 @@ void Terrain::_process(double delta) {
 		if (first_tick || (pos - last_player_pos).length() >= stream_update_threshold) {
 			last_player_pos = pos;
 			update_streaming(pos);
+
+			// A Mesh Source has no async work to wait for: it is ready after its
+			// first update, even if no assigned chunk is within range.
+			if (chunk_source == CHUNK_SOURCE_MESH && !streaming_ready) {
+				streaming_ready = true;
+				finish_terrain();
+			}
 		}
 
 		// Lazily rebuild merged LOD meshes after chunk streams.
@@ -355,7 +357,7 @@ void Terrain::resolve_or_create_world() {
 // Chunk generation — fixed-grid mode
 // ---------------------------------------------------------------------------
 bool Terrain::streaming_active() const {
-	return streaming_mode && chunk_source == CHUNK_SOURCE_VOXEL;
+	return streaming_mode;
 }
 
 void Terrain::generate_chunks() {
@@ -813,6 +815,10 @@ void Terrain::init_streaming() {
 // CLIPBOX streaming: for each of 4 LOD rings, compute the desired set of
 // chunks (box-shaped shell around the player), submit new ones, unload old ones.
 void Terrain::update_streaming(const Vector3& player_pos) {
+	if (chunk_source == CHUNK_SOURCE_MESH) {
+		update_streaming_mesh(player_pos);
+		return;
+	}
 	for (int lod = 0; lod < 4; ++lod) {
 		float vs             = (float)(1 << lod);           // 1, 2, 4, 8
 		float chunk_world_sz = (float)chunk_size * vs;
@@ -858,6 +864,41 @@ void Terrain::update_streaming(const Vector3& player_pos) {
 		}
 		for (uint64_t key : to_unload) unload_chunk_by_key(key);
 	}
+}
+
+// Mesh Source streaming.  The Terrain Mesh Set says which chunks exist; a chunk is
+// wanted when its centre is within lod_0_radius of the player on X and Z.  Height
+// is ignored (authored terrain may be multi-level) and so are stream_height_chunks
+// and the island settings.  Unassigned coordinates are never requested.
+void Terrain::update_streaming_mesh(const Vector3& player_pos) {
+	if (terrain_mesh_set.is_null()) return;
+
+	const float radius = lod_radii[0];
+	const float cs     = (float)chunk_size;
+
+	std::unordered_set<uint64_t> desired;
+	Array coords = terrain_mesh_set->get_chunk_coords();
+	for (int i = 0; i < coords.size(); ++i) {
+		Vector3i c = coords[i];
+		float centre_x = ((float)c.x + 0.5f) * cs;
+		float centre_z = ((float)c.z + 0.5f) * cs;
+		if (std::abs(centre_x - player_pos.x) > radius || std::abs(centre_z - player_pos.z) > radius) continue;
+		desired.insert(chunk_key(c.x, c.y, c.z, 0));
+	}
+
+	for (uint64_t key : desired) {
+		if (chunk_map.count(key) != 0) continue;
+		request_chunk(key_cx(key), key_cy(key), key_cz(key), 0, 1.0f);
+		if (chunk_map.count(key) != 0) {
+			emit_signal("chunk_ready", key_cx(key), key_cy(key), key_cz(key));
+		}
+	}
+
+	std::vector<uint64_t> to_unload;
+	for (auto& [key, chunk] : chunk_map) {
+		if (desired.count(key) == 0) to_unload.push_back(key);
+	}
+	for (uint64_t key : to_unload) unload_chunk_by_key(key);
 }
 
 // Removes a chunk from the scene, clears its neighbor back-references,

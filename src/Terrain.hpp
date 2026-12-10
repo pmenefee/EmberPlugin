@@ -139,8 +139,7 @@ private:
 	void worker_loop();
 	void submit_task(std::function<void()> task);
 
-	// True when chunks stream around the player.  Streaming is a Voxel Source
-	// feature for now; a Mesh Source loads every assigned chunk up front.
+	// True when chunks stream around the player (either Chunk Source).
 	bool    streaming_active() const;
 	void    generate_chunks();
 	void    spawn_mesh_chunk(int cx, int cy, int cz);
@@ -171,6 +170,9 @@ private:
 	void    resolve_or_create_world();
 	void    init_streaming();
 	void    update_streaming(const Vector3& player_pos);
+	// Mesh Source streaming: loads the assigned chunks within lod_0_radius of the
+	// player (XZ, any height) and unloads the rest.
+	void    update_streaming_mesh(const Vector3& player_pos);
 	void    unload_chunk_by_key(uint64_t key);
 
 	Chunk*  get_chunk_at(int cx, int cy, int cz, int lod = 0) const;
