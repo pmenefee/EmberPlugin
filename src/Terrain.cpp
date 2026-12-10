@@ -367,7 +367,9 @@ void Terrain::generate_chunks() {
 	if (chunk_source == CHUNK_SOURCE_MESH) {
 		// Mesh Source: the set defines which chunks exist.  Chunks are built
 		// synchronously on the main thread (there is no noise to compute), so
-		// there is nothing to wait for.
+		// there is nothing to wait for.  Saved (converted) chunks win over the set.
+		world_metadata_node = get_world_metadata_node();
+		resolve_or_create_world();
 		if (terrain_mesh_set.is_null()) {
 			UtilityFunctions::push_warning("Terrain: chunk_source is Mesh but terrain_mesh_set is not set.");
 		} else {
@@ -381,7 +383,9 @@ void Terrain::generate_chunks() {
 				}
 			}
 		}
-		finish_terrain();
+		// Finish on the next idle frame, like the Voxel Source's async generation,
+		// so a caller can await terrain_ready right after add_child.
+		callable_mp(this, &Terrain::finish_terrain).call_deferred();
 		return;
 	}
 
@@ -434,6 +438,28 @@ void Terrain::request_chunk(int cx, int cy, int cz, int lod, float voxel_scale) 
 // the authored mesh is already a resource, so there is no worker-thread step.
 void Terrain::spawn_mesh_chunk(int cx, int cy, int cz) {
 	if (terrain_mesh_set.is_null()) return;
+
+	// A saved copy is a previously converted chunk, i.e. an ordinary Voxel Chunk
+	// carrying the player's edits; it wins over the authored mesh.
+	if (world_metadata_node != nullptr && !world_id.is_empty()) {
+		Chunk* saved = load_chunk_from_db(cx, cy, cz);
+		if (saved != nullptr) {
+			if (saved->get_density_data().size() == chunk_size * chunk_size * chunk_size) {
+				saved->set_position(Vector3((float)(cx * chunk_size), (float)(cy * chunk_size), (float)(cz * chunk_size)));
+				saved->set_cross_lod_fn([this](float wx, float wy, float wz) {
+					return sample_density_world(wx, wy, wz);
+				});
+				attach_chunk(saved, cx, cy, cz, 0);
+				return;
+			}
+			UtilityFunctions::push_warning(String("Terrain: saved chunk (")
+			    + String::num_int64(cx) + ", " + String::num_int64(cy) + ", " + String::num_int64(cz)
+			    + ") does not match chunk_size " + String::num_int64(chunk_size)
+			    + "; using the authored mesh instead.");
+			memdelete(saved);
+		}
+	}
+
 	Ref<Mesh> mesh = terrain_mesh_set->get_chunk_mesh(Vector3i(cx, cy, cz));
 	if (mesh.is_null()) return;
 
@@ -499,17 +525,38 @@ void Terrain::prepare_mesh_neighbours(int cx, int cy, int cz) {
 			for (int dx = -1; dx <= 1; ++dx) {
 				if (dx == 0 && dy == 0 && dz == 0) continue;
 				Chunk* nb = get_chunk_at(cx + dx, cy + dy, cz + dz, 0);
-				if (nb == nullptr || !nb->is_mesh_chunk() || nb->has_sampling_grid()) continue;
-
-				std::vector<uint8_t> grid = assembly->voxelize(
-				    nb->get_chunk_pos_x(), nb->get_chunk_pos_y(), nb->get_chunk_pos_z(), cs, cs, cs);
-				PackedByteArray pba;
-				pba.resize((int)grid.size());
-				memcpy(pba.ptrw(), grid.data(), grid.size());
-				nb->set_sampling_grid(pba);
+				if (nb == nullptr || !nb->is_mesh_chunk()) continue;
+				ensure_sampling_grid(nb);
 			}
 		}
 	}
+}
+
+void Terrain::ensure_sampling_grid(Chunk* mesh_chunk) {
+	if (mesh_chunk == nullptr || !mesh_chunk->is_mesh_chunk() || mesh_chunk->has_sampling_grid()) return;
+	const ember::meshsource::TriangleAssembly* assembly = get_mesh_assembly();
+	if (assembly == nullptr) return;
+	const int cs = chunk_size;
+
+	std::vector<uint8_t> grid = assembly->voxelize(
+	    mesh_chunk->get_chunk_pos_x(), mesh_chunk->get_chunk_pos_y(), mesh_chunk->get_chunk_pos_z(), cs, cs, cs);
+	PackedByteArray pba;
+	pba.resize((int)grid.size());
+	memcpy(pba.ptrw(), grid.data(), grid.size());
+	mesh_chunk->set_sampling_grid(pba);
+}
+
+bool Terrain::has_voxel_neighbour(int cx, int cy, int cz) const {
+	for (int dz = -1; dz <= 1; ++dz) {
+		for (int dy = -1; dy <= 1; ++dy) {
+			for (int dx = -1; dx <= 1; ++dx) {
+				if (dx == 0 && dy == 0 && dz == 0) continue;
+				Chunk* nb = get_chunk_at(cx + dx, cy + dy, cz + dz, 0);
+				if (nb != nullptr && !nb->is_mesh_chunk()) return true;
+			}
+		}
+	}
+	return false;
 }
 
 void Terrain::convert_mesh_chunk(Chunk* chunk) {
@@ -615,6 +662,16 @@ Chunk* Terrain::make_chunk_node(int cx, int cy, int cz, int lod, float voxel_sca
 void Terrain::attach_chunk(Chunk* chunk, int cx, int cy, int cz, int lod) {
 	chunk_container->add_child(chunk);
 	chunk_map[chunk_key(cx, cy, cz, lod)] = chunk;
+
+	// Mesh Source: a Voxel Chunk and an authored neighbour must agree on the density
+	// across their border before either meshes, whichever of the two arrives first.
+	if (chunk_source == CHUNK_SOURCE_MESH) {
+		if (chunk->is_mesh_chunk()) {
+			if (has_voxel_neighbour(cx, cy, cz)) ensure_sampling_grid(chunk);
+		} else {
+			prepare_mesh_neighbours(cx, cy, cz);
+		}
+	}
 
 	// In streaming mode: link neighbors immediately and build this chunk's mesh.
 	// In fixed-grid mode: finish_terrain() does a single batch link + rebuild.
@@ -894,7 +951,9 @@ Chunk* Terrain::load_chunk_from_db(int cx, int cy, int cz) {
 	if (world_metadata_node == nullptr || world_id.is_empty()) return nullptr;
 
 	Dictionary result = world_metadata_node->get_chunk(world_id, cx, cy, cz, 0);
-	if (!result.has("success") || !(bool)result["success"]) return nullptr;
+	// The service returns the chunk record itself, or an empty Dictionary when there
+	// is no such chunk (or on error); it never carries a "success" flag.
+	if (!result.has("density_data")) return nullptr;
 
 	print_line("Terrain: loaded chunk (", cx, ",", cy, ",", cz, ") from DB");
 
@@ -928,7 +987,8 @@ void Terrain::save_chunk_to_db(Chunk* chunk) {
 	    chunk->get_density_data(),
 	    chunk->get_material_data());
 
-	if (!result.has("success") || !(bool)result["success"]) {
+	// upsert_chunk returns the stored record, or an empty Dictionary on failure.
+	if (result.is_empty()) {
 		print_line("Terrain: failed to save chunk (",
 		    chunk->get_chunk_pos_x(), ",", chunk->get_chunk_pos_y(), ",", chunk->get_chunk_pos_z(),
 		    ") to DB");
@@ -1205,7 +1265,8 @@ void  Terrain::set_island_center_z(float p_z) {
 NodePath Terrain::get_world_metadata_node_path() const { return world_metadata_node_path; }
 void     Terrain::set_world_metadata_node_path(const NodePath& p_path) {
 	world_metadata_node_path = p_path;
-	world_metadata_node = get_world_metadata_node();
+	// The path can only be resolved inside the tree; _ready/generate re-resolve it.
+	world_metadata_node = is_inside_tree() ? get_world_metadata_node() : nullptr;
 }
 
 String Terrain::get_world_id()                    const { return world_id; }

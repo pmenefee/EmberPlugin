@@ -151,6 +151,9 @@ private:
 	// Gives every Mesh Chunk in the 26-neighbourhood of (cx, cy, cz) a (cached)
 	// read-only sampling grid, so a Voxel Chunk there meshes seamlessly against it.
 	void    prepare_mesh_neighbours(int cx, int cy, int cz);
+	// Voxelises one Mesh Chunk into its read-only sampling grid (cached).
+	void    ensure_sampling_grid(Chunk* mesh_chunk);
+	bool    has_voxel_neighbour(int cx, int cy, int cz) const;
 	void    clear_chunks();
 	void    link_chunk_neighbors();
 	// "This chunk is wanted": the single entry point used by fixed-grid generation
