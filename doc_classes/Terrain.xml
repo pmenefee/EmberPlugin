@@ -1,41 +1,139 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="Terrain" inherits="Node3D" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
-		Custom 3D terrain preview node for Godot Engine.
+		Streaming voxel terrain node with 4-level LOD and runtime deformation.
 	</brief_description>
 	<description>
-		Terrain is a scene-addable 3D node that builds a simple preview mesh and debug overlays in the editor and at runtime.
-		It is intended as a starting point for terrain generation and deformation work.
+		Terrain is the top-level node for the Ember voxel terrain system. It manages an async C++ thread pool for chunk generation, a spatial hash of active [Chunk] nodes, 4-level LOD streaming around a player, Transvoxel mesh extraction, and runtime sphere deformation.
+
+		[b]Two operating modes:[/b]
+
+		[b]Fixed-grid mode[/b] ([member streaming_mode] = [code]false[/code]): Generates a static [member width] × [member height] × [member depth] grid of chunks on [code]_ready[/code]. Suitable for small enclosed areas or editor previews.
+
+		[b]Streaming mode[/b] ([member streaming_mode] = [code]true[/code]): Loads and unloads chunks dynamically around the node referenced by [member player_path]. Four concentric LOD shells define how far each resolution level extends. LOD 0 (1 m voxels) is nearest; LOD 3 (8 m voxels) is farthest. Distant LOD 2 and 3 chunks are merged into single draw calls per LOD band.
+
+		[b]Signals:[/b] [signal terrain_ready] fires once all initial chunks are meshed. [signal chunk_ready] fires for each individual chunk.
+
+		[b]Deformation:[/b] Call [method modify_sphere] with a world-space position and radius to dig (density 0) or build (density 255) terrain at runtime. The method rebuilds only the affected chunks.
+
+		[b]Mesh Source:[/b] Set [member chunk_source] to [code]Mesh[/code] and assign a [TerrainMeshSet] to [member terrain_mesh_set] to use an authored mesh per chunk instead of procedural voxels. Assigned chunks render their mesh as authored and collide with it; the set defines which chunks exist, so [member width], [member height], [member depth], [member island_radius] and [member stream_height_chunks] are ignored. The first [method modify_sphere] that reaches a mesh chunk converts it, one-way, into a voxel chunk. See [method validate_mesh_set].
+
+		[b]Persistence:[/b] Assign a [WorldMetadataNode] via [member world_metadata_node_path] and set [member world_id] to enable PostgreSQL-backed chunk save/load.
 	</description>
 	<tutorials>
 	</tutorials>
 	<methods>
-		<method name="generate_terrain">
+		<method name="modify_sphere">
 			<return type="void" />
+			<param index="0" name="world_pos" type="Vector3" />
+			<param index="1" name="radius" type="float" />
+			<param index="2" name="density" type="int" />
+			<param index="3" name="material" type="int" />
 			<description>
-				Placeholder hook for terrain generation logic.
+				Modifies all voxels whose centres fall within a sphere centred at [param world_pos] with the given [param radius] (world units). Each affected voxel's density is set to [param density] and material to [param material], then all overlapping chunks are rebuilt.
+
+				[b]Common values:[/b]
+				[codeblock]
+				# Dig a hole
+				terrain.modify_sphere(hit_pos, 2.0, 0, 0)
+				# Fill with soil (material ID 1)
+				terrain.modify_sphere(hit_pos, 1.0, 255, 1)
+				[/codeblock]
+
+				See [Chunk] for the full material ID table.
 			</description>
 		</method>
-		<method name="generate_triangle">
-			<return type="ArrayMesh" />
+		<method name="validate_mesh_set">
+			<return type="Dictionary" />
 			<description>
-				Builds the current flat triangle preview mesh used by Terrain.
-				@return An ArrayMesh representing the preview terrain geometry.
+				Mesh Source only. Checks the [member terrain_mesh_set] and returns [code]{ "watertight": bool, "open_edges": int, "border_open_edges": int, "samples": PackedVector3Array }[/code]. Open edges are edges that do not close up when all chunk meshes are taken together; [code]border_open_edges[/code] counts those lying on a chunk border, i.e. adjacent meshes whose boundary vertices do not coincide. [code]samples[/code] holds world positions of some of them. Advisory only: the same problems are logged as a warning when the set loads and never block loading. Individual chunk meshes may be open at shared faces; only the whole assembly needs to be watertight, which deformation relies on.
+			</description>
+		</method>
+		<method name="regenerate_terrain">
+			<return type="void" />
+			<description>
+				Tears down all existing chunks and regenerates the terrain from scratch using the current property values. In streaming mode this re-initialises the streaming state; in fixed-grid mode it rebuilds the full grid. Useful for applying seed or dimension changes at runtime.
 			</description>
 		</method>
 	</methods>
 	<members>
-		<member name="debug_vertex_debug_label_size" type="int" setter="set_debug_vertex_debug_label_size" getter="get_debug_vertex_debug_label_size" default="18">
-			Font size used for the coordinate labels above each vertex.
+		<member name="chunk_source" type="int" setter="set_chunk_source" getter="get_chunk_source" default="0">
+			Where chunk surfaces come from: [code]0[/code] = Voxel (procedural density grid meshed with Marching Cubes), [code]1[/code] = Mesh (an authored mesh per chunk from [member terrain_mesh_set]). One source per Terrain. Changing it regenerates the terrain.
 		</member>
-		<member name="debug_vertex_debug_line_height" type="float" setter="set_debug_vertex_debug_line_height" getter="get_debug_vertex_debug_line_height" default="0.25">
-			Height of the debug line drawn upward from each terrain vertex.
+		<member name="chunk_size" type="int" setter="set_chunk_size" getter="get_chunk_size" default="16">
+			Number of voxels per side in each chunk. Valid range: 8–64. Applies uniformly to all three axes. Changing this triggers a full terrain regeneration.
 		</member>
-		<member name="debug_show_debug_tools" type="bool" setter="set_debug_show_debug_tools" getter="get_debug_show_debug_tools" default="true">
-			Shows or hides the debug lines and coordinate labels as a single toggle.
+		<member name="debug_show_debug_tools" type="bool" setter="set_debug_show_debug_tools" getter="get_debug_show_debug_tools" default="false">
+			Toggles debug visualisations (normal overlays, coordinate labels) on all managed chunks. Equivalent to setting [member Chunk.show_normals] on every child chunk simultaneously.
 		</member>
-		<member name="material" type="StandardMaterial3D" setter="set_material" getter="get_material">
-			Material applied to the preview terrain mesh.
+		<member name="depth" type="int" setter="set_depth" getter="get_depth" default="1">
+			Number of chunks in the Z direction when [member streaming_mode] is [code]false[/code]. Valid range: 1–16. Ignored in streaming mode.
+		</member>
+		<member name="height" type="int" setter="set_height" getter="get_height" default="2">
+			Number of chunks in the Y direction when [member streaming_mode] is [code]false[/code]. Valid range: 1–100. Ignored in streaming mode.
+		</member>
+		<member name="island_center_x" type="float" setter="set_island_center_x" getter="get_island_center_x" default="0.0">
+			World-space X coordinate of the island centre used by the falloff function. Voxels at this X position (combined with [member island_center_z]) experience the strongest density; density tapers to zero at [member island_radius].
+		</member>
+		<member name="island_center_z" type="float" setter="set_island_center_z" getter="get_island_center_z" default="0.0">
+			World-space Z coordinate of the island centre. See [member island_center_x].
+		</member>
+		<member name="island_radius" type="float" setter="set_island_radius" getter="get_island_radius" default="256.0">
+			Horizontal radius (world units) of the island land mass. The noise-based density is multiplied by a radial falloff that reaches zero at this distance from the island centre, producing a naturally bounded island surrounded by ocean. Valid range: 64–8192.
+		</member>
+		<member name="lod_0_radius" type="float" setter="set_lod_0_radius" getter="get_lod_0_radius" default="64.0">
+			Distance from the player (world units) within which LOD 0 chunks are loaded. LOD 0 uses 1 m voxels — the highest detail level. Per-chunk meshes are kept separate for targeted deformation rebuilds. Valid range: 16–512.
+		</member>
+		<member name="lod_1_radius" type="float" setter="set_lod_1_radius" getter="get_lod_1_radius" default="256.0">
+			Outer streaming radius for LOD 1 chunks (2 m voxels). Chunks beyond [member lod_0_radius] and within this distance are loaded at half resolution. Valid range: 32–1024.
+		</member>
+		<member name="lod_2_radius" type="float" setter="set_lod_2_radius" getter="get_lod_2_radius" default="512.0">
+			Outer streaming radius for LOD 2 chunks (4 m voxels). Geometry is merged into a single draw call per LOD band at this level. Valid range: 64–2048.
+		</member>
+		<member name="lod_3_radius" type="float" setter="set_lod_3_radius" getter="get_lod_3_radius" default="1024.0">
+			Outer streaming radius for LOD 3 chunks (8 m voxels). Maximum visible range. Geometry is merged into a single draw call. Valid range: 128–4096.
+		</member>
+		<member name="player_path" type="NodePath" setter="set_player_path" getter="get_player_path" default="NodePath(&quot;&quot;)">
+			[NodePath] to the node used as the streaming origin. Only used when [member streaming_mode] is [code]true[/code]. The Terrain tracks this node's position each frame and updates the LOD shells when movement exceeds [member stream_update_threshold].
+		</member>
+		<member name="seed" type="int" setter="set_seed" getter="get_seed" default="12345">
+			Integer seed passed to the procedural noise generator. Different seeds produce entirely different terrain shapes while preserving the same overall island silhouette defined by [member island_radius].
+		</member>
+		<member name="stream_height_chunks" type="int" setter="set_stream_height_chunks" getter="get_stream_height_chunks" default="3">
+			Number of chunk layers to load above and below the player's current Y chunk position when in streaming mode. Increase this for tall terrain or deep underground exploration. Valid range: 1–16.
+		</member>
+		<member name="stream_update_threshold" type="float" setter="set_stream_update_threshold" getter="get_stream_update_threshold" default="8.0">
+			Minimum distance (world units) the player must move horizontally before the streaming system re-evaluates which chunks to load or unload. Lower values keep the LOD shells more tightly centred on the player at the cost of more frequent updates. Valid range: 1–64.
+		</member>
+		<member name="streaming_mode" type="bool" setter="set_streaming_mode" getter="get_streaming_mode" default="false">
+			When [code]true[/code], chunks stream in and out dynamically around the node at [member player_path] using the four LOD radius properties. When [code]false[/code], a fixed [member width] × [member height] × [member depth] grid is generated on [code]_ready[/code].
+		</member>
+		<member name="width" type="int" setter="set_width" getter="get_width" default="2">
+			Number of chunks in the X direction when [member streaming_mode] is [code]false[/code]. Valid range: 1–100. Ignored in streaming mode.
+		</member>
+		<member name="terrain_mesh_set" type="TerrainMeshSet" setter="set_terrain_mesh_set" getter="get_terrain_mesh_set">
+			The authored meshes used when [member chunk_source] is Mesh. Meshes are in chunk-local space ([code]0..chunk_size[/code] on each axis) and are used exactly as authored; a mesh that leaves its chunk's bounds is allowed but logs a warning.
+		</member>
+		<member name="world_id" type="String" setter="set_world_id" getter="get_world_id" default="&quot;&quot;">
+			UUID string identifying this world in the database. Used together with [member world_metadata_node_path] to load existing chunk data on startup and save modified chunks on unload. Leave empty to disable persistence.
+		</member>
+		<member name="world_metadata_node_path" type="NodePath" setter="set_world_metadata_node_path" getter="get_world_metadata_node_path" default="NodePath(&quot;&quot;)">
+			[NodePath] to a sibling [WorldMetadataNode] that handles PostgreSQL persistence. When set, the Terrain will attempt to load existing chunk density data from the database before falling back to procedural generation, and will save modified chunks when they are unloaded.
 		</member>
 	</members>
+	<signals>
+		<signal name="chunk_ready">
+			<param index="0" name="cx" type="int" />
+			<param index="1" name="cy" type="int" />
+			<param index="2" name="cz" type="int" />
+			<description>
+				Emitted on the main thread once a single chunk has been generated, meshed, and added to the scene. [param cx], [param cy], [param cz] are the chunk grid coordinates. In streaming mode this fires continuously as the player moves; in fixed-grid mode it fires once per chunk during initial generation.
+			</description>
+		</signal>
+		<signal name="terrain_ready">
+			<description>
+				Emitted when all expected chunks have been finalised. In fixed-grid mode this fires once after the full [member width] × [member height] × [member depth] grid is built. In streaming mode it fires after the initial load burst completes. Use this signal to safely spawn the player or run any logic that requires the terrain collision to be present.
+			</description>
+		</signal>
+	</signals>
 </class>

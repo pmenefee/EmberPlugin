@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="TerrainMeshSet" inherits="Resource" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+		Maps chunk coordinates to authored meshes; the input of a Terrain's Mesh Source.
+	</brief_description>
+	<description>
+		A saveable resource listing which chunks exist and which mesh is each one's surface. Assign it to [member Terrain.terrain_mesh_set] and set [member Terrain.chunk_source] to Mesh.
+
+		Meshes are in chunk-local space ([code]0..chunk_size[/code] on each axis). The set of assigned coordinates is also the terrain's extent: unassigned coordinates are empty (air).
+
+		For deformation to classify solid and air correctly, the union of all meshes must be watertight (every edge shared by two triangles across the whole assembly). Individual chunk meshes may be open where they meet a neighbour, so caves can cross chunk borders. See [method Terrain.validate_mesh_set].
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="get_chunk_coords" qualifiers="const">
+			<return type="Array" />
+			<description>
+				Returns the [Vector3i] chunk coordinates that have a mesh.
+			</description>
+		</method>
+		<method name="get_chunk_mesh" qualifiers="const">
+			<return type="Mesh" />
+			<param index="0" name="coord" type="Vector3i" />
+			<description>
+				Returns the mesh assigned to [param coord], or [code]null[/code].
+			</description>
+		</method>
+		<method name="has_chunk_mesh" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="coord" type="Vector3i" />
+			<description>
+				Returns [code]true[/code] if [param coord] has a mesh.
+			</description>
+		</method>
+		<method name="remove_chunk_mesh">
+			<return type="void" />
+			<param index="0" name="coord" type="Vector3i" />
+			<description>
+				Removes the mesh at [param coord].
+			</description>
+		</method>
+		<method name="set_chunk_mesh">
+			<return type="void" />
+			<param index="0" name="coord" type="Vector3i" />
+			<param index="1" name="mesh" type="Mesh" />
+			<description>
+				Assigns [param mesh] to chunk [param coord]. Passing [code]null[/code] removes the entry.
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="entries" type="Dictionary" setter="set_entries" getter="get_entries" default="{}">
+			Chunk coordinate ([Vector3i]) to [Mesh]. Prefer [method set_chunk_mesh] in scripts.
+		</member>
+	</members>
+</class>

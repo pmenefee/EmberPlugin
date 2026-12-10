@@ -1,73 +1,107 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<class name="Chunk" inherits="Node3D" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../godot-cpp/gdextension/gdextension_interface.xsd">
+<class name="Chunk" inherits="Node3D" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
-		A 3D voxel-based chunk that can generate terrain with caves and resources.
+		A 16³-voxel unit of terrain mesh with LOD support and physics collision.
 	</brief_description>
 	<description>
-		Chunk represents a 3D volume of voxels that can generate terrain meshes with caves and subterranean resources. Each voxel has density data (determining if it's solid or air) and material data (determining what type of material it is).
+		Chunk represents a fixed-size volume of voxels that is meshed using Transvoxel isosurface extraction. The isosurface threshold is 127: voxels with density &gt; 127 are solid, those with density ≤ 127 are air. Smooth per-vertex normals are computed via central differences across the density field, with cross-chunk density sampling via neighbor links.
 
-		The chunk uses a culled meshing algorithm that only generates faces for voxels that border air, making it efficient for rendering. It supports procedural generation with noise-based terrain and cave systems.
+		Chunks are typically created and managed by a parent [Terrain] node. You can also create standalone Chunks for custom workflows, populate [member density_data] and [member material_data] manually, then call [method rebuild_mesh].
 
-		Material types:
-		- 0: Air
-		- 1: Surface/Dirt (brown)
-		- 2: Stone (gray)
-		- 3: Deep Stone (dark blue-gray)
-		- 4: Ore (gold/yellow)
+		[b]Material IDs[/b] (stored per-voxel in [member material_data]):
+		[codeblock]
+		0  - Air       (not rendered)
+		1  - Soil      (brown,  surface / grass layer)
+		2  - Stone     (gray)
+		3  - DeepStone (dark blue-gray, deep underground)
+		4  - Coal      (near-black)
+		5  - Iron      (warm tan)
+		6  - Copper    (orange-brown)
+		7  - Tin       (light blue-gray)
+		8  - Gold      (bright yellow)
+		9  - Silver    (near-white)
+		10 - Gemstone  (bright green)
+		11 - Clay      (terracotta)
+		[/codeblock]
+
+		[b]Voxel indexing:[/b] flat array, index = x + y * size_x + z * size_x * size_y.
+
+		[b]LOD:[/b] At LOD level [i]l[/i], each voxel represents 2^l world units. The physical size of the chunk in world space is [code]chunk_size * 2^lod_level[/code] metres per side.
 	</description>
 	<tutorials>
 	</tutorials>
 	<methods>
+		<method name="generate_chunk_mesh">
+			<return type="void" />
+			<description>
+				Low-level internal method that runs the Transvoxel extraction pipeline and uploads the resulting [ArrayMesh] and collision shape. Prefer [method rebuild_mesh] for external callers — it performs the same operation via the public API path.
+			</description>
+		</method>
 		<method name="initialize_empty">
 			<return type="void" />
 			<description>
-				Initializes the chunk with all voxels set to air (density = 0).
+				Fills [member density_data] and [member material_data] with zeros (all air) and resizes both arrays to [code]chunk_size_x * chunk_size_y * chunk_size_z[/code]. Call before populating voxels manually.
 			</description>
 		</method>
 		<method name="initialize_with_noise">
 			<return type="void" />
 			<param index="0" name="seed" type="int" />
 			<description>
-				Generates terrain and caves using noise-based procedural generation with the given seed. Creates varied terrain height, cave systems, and places different material types including ore veins.
+				Generates terrain using octave Perlin noise with the given [param seed]. Produces varied surface height, cave systems, and material layering (soil at the surface, stone below, deep stone deeper still). Does not apply island falloff; use the parent [Terrain] node when island-shaped terrain is required.
+			</description>
+		</method>
+		<method name="has_sampling_grid">
+			<return type="bool" />
+			<description>
+				True if this mesh chunk holds a read-only voxelisation of its authored surface. It is computed lazily when a neighbouring chunk is converted to voxels, so that Marching Cubes sees real density across the shared border. It is never rendered, edited or saved.
+			</description>
+		</method>
+		<method name="is_mesh_chunk">
+			<return type="bool" />
+			<description>
+				True if this chunk's surface is an authored mesh from a [TerrainMeshSet] (Mesh Source) rather than voxel data. Becomes false for good once the chunk is converted by a deformation.
 			</description>
 		</method>
 		<method name="rebuild_mesh">
 			<return type="void" />
 			<description>
-				Regenerates the mesh from the current voxel data. Call this after manually modifying density or material data.
+				Re-runs Transvoxel mesh extraction and updates the physics collision shape from the current [member density_data] and [member material_data]. Call this after modifying voxel data directly (e.g. via [member density_data] or [member material_data] property assignment).
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="chunk_pos_x" type="int" setter="set_chunk_pos_x" getter="get_chunk_pos_x" default="0">
-			The X coordinate of this chunk in world chunk coordinates.
+			X coordinate of this chunk in the chunk grid. World-space X origin = [code]chunk_pos_x * chunk_size_x * (2 ^ lod_level)[/code].
 		</member>
 		<member name="chunk_pos_y" type="int" setter="set_chunk_pos_y" getter="get_chunk_pos_y" default="0">
-			The Y coordinate of this chunk in world chunk coordinates.
+			Y coordinate of this chunk in the chunk grid. World-space Y origin = [code]chunk_pos_y * chunk_size_y * (2 ^ lod_level)[/code].
 		</member>
 		<member name="chunk_pos_z" type="int" setter="set_chunk_pos_z" getter="get_chunk_pos_z" default="0">
-			The Z coordinate of this chunk in world chunk coordinates.
+			Z coordinate of this chunk in the chunk grid. World-space Z origin = [code]chunk_pos_z * chunk_size_z * (2 ^ lod_level)[/code].
 		</member>
 		<member name="chunk_size_x" type="int" setter="set_chunk_size_x" getter="get_chunk_size_x" default="16">
-			The number of voxels in the X dimension. Changing this reinitializes the chunk.
+			Number of voxels in the X dimension. Valid range: 1–64. Changing this reinitializes the voxel arrays and clears all density/material data.
 		</member>
 		<member name="chunk_size_y" type="int" setter="set_chunk_size_y" getter="get_chunk_size_y" default="16">
-			The number of voxels in the Y dimension. Changing this reinitializes the chunk.
+			Number of voxels in the Y dimension. Valid range: 1–64. Changing this reinitializes the voxel arrays and clears all density/material data.
 		</member>
 		<member name="chunk_size_z" type="int" setter="set_chunk_size_z" getter="get_chunk_size_z" default="16">
-			The number of voxels in the Z dimension. Changing this reinitializes the chunk.
+			Number of voxels in the Z dimension. Valid range: 1–64. Changing this reinitializes the voxel arrays and clears all density/material data.
 		</member>
-		<member name="density_data" type="PackedByteArray" setter="set_density_data" getter="get_density_data">
-			Raw density data for all voxels. 0 = air, 255 = solid. Values &gt; 127 are considered solid. Array size should be chunk_size_x * chunk_size_y * chunk_size_z.
+		<member name="density_data" type="PackedByteArray" setter="set_density_data" getter="get_density_data" default="PackedByteArray()">
+			Flat byte array of voxel density values. Length must equal [code]chunk_size_x * chunk_size_y * chunk_size_z[/code]. Index = [code]x + y * size_x + z * size_x * size_y[/code]. Values [b]above 127[/b] are solid; values 127 and below are air. The isosurface is placed by interpolating between voxel centres at the 127 threshold.
 		</member>
-		<member name="material_data" type="PackedByteArray" setter="set_material_data" getter="get_material_data">
-			Raw material type data for all voxels. Determines the color and type of each voxel. Array size should be chunk_size_x * chunk_size_y * chunk_size_z.
+		<member name="material_data" type="PackedByteArray" setter="set_material_data" getter="get_material_data" default="PackedByteArray()">
+			Flat byte array of material IDs, one per voxel. Same length and indexing as [member density_data]. IDs 0–11 map to the material colour table described in the class description. Values are baked into mesh vertex colours.
 		</member>
 		<member name="render_material" type="StandardMaterial3D" setter="set_render_material" getter="get_render_material">
-			The material used for rendering the chunk mesh. By default, uses vertex colors to show different material types.
+			Override [StandardMaterial3D] applied to the generated chunk mesh. When [code]null[/code] a default unlit vertex-colour material is used automatically. Set [member use_material_colors] to [code]true[/code] to see material-type colours.
+		</member>
+		<member name="show_normals" type="bool" setter="set_show_normals" getter="get_show_normals" default="false">
+			Debug overlay: when [code]true[/code], draws line segments from each mesh vertex along its smooth normal vector. Useful for diagnosing normal discontinuities at chunk boundaries.
 		</member>
 		<member name="use_material_colors" type="bool" setter="set_use_material_colors" getter="get_use_material_colors" default="true">
-			If true, voxels are colored based on their material type. If false, all voxels use a default gray color.
+			When [code]true[/code], mesh vertex colours are driven by the material ID colour table (see class description). When [code]false[/code], all voxels render in a flat mid-grey.
 		</member>
 	</members>
 </class>
