@@ -487,6 +487,31 @@ const ember::meshsource::TriangleAssembly* Terrain::get_mesh_assembly() {
 	return mesh_assembly.get();
 }
 
+void Terrain::prepare_mesh_neighbours(int cx, int cy, int cz) {
+	const ember::meshsource::TriangleAssembly* assembly = get_mesh_assembly();
+	if (assembly == nullptr) return;
+	const int cs = chunk_size;
+
+	// Marching Cubes reads density through chains of up to three neighbour hops, so
+	// edge and corner neighbours matter as well as face neighbours.
+	for (int dz = -1; dz <= 1; ++dz) {
+		for (int dy = -1; dy <= 1; ++dy) {
+			for (int dx = -1; dx <= 1; ++dx) {
+				if (dx == 0 && dy == 0 && dz == 0) continue;
+				Chunk* nb = get_chunk_at(cx + dx, cy + dy, cz + dz, 0);
+				if (nb == nullptr || !nb->is_mesh_chunk() || nb->has_sampling_grid()) continue;
+
+				std::vector<uint8_t> grid = assembly->voxelize(
+				    nb->get_chunk_pos_x(), nb->get_chunk_pos_y(), nb->get_chunk_pos_z(), cs, cs, cs);
+				PackedByteArray pba;
+				pba.resize((int)grid.size());
+				memcpy(pba.ptrw(), grid.data(), grid.size());
+				nb->set_sampling_grid(pba);
+			}
+		}
+	}
+}
+
 void Terrain::convert_mesh_chunk(Chunk* chunk) {
 	const ember::meshsource::TriangleAssembly* assembly = get_mesh_assembly();
 	if (assembly == nullptr || chunk == nullptr || !chunk->is_mesh_chunk()) return;
@@ -514,6 +539,10 @@ void Terrain::convert_mesh_chunk(Chunk* chunk) {
 			}
 		}
 	}
+
+	// Authored neighbours need sampling grids BEFORE this chunk first meshes, or
+	// Marching Cubes would treat them as air and wall off the shared border.
+	prepare_mesh_neighbours(cx, cy, cz);
 
 	// One-way: from here on this is an ordinary Voxel Chunk.  set_density_data
 	// rebuilds the surface (and collision) with Marching Cubes.

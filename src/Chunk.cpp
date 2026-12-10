@@ -54,6 +54,7 @@ void Chunk::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("initialize_with_noise", "seed"), &Chunk::initialize_with_noise);
 	ClassDB::bind_method(D_METHOD("rebuild_mesh"),        &Chunk::rebuild_mesh);
 	ClassDB::bind_method(D_METHOD("is_mesh_chunk"),       &Chunk::is_mesh_chunk);
+	ClassDB::bind_method(D_METHOD("has_sampling_grid"),   &Chunk::has_sampling_grid);
 
 	// ---- Render material ----
 	// Explicit cast needed for const getter returning a Ref<>.
@@ -127,6 +128,10 @@ uint8_t Chunk::get_density(int x, int y, int z) const {
 	int idx = get_voxel_index(x, y, z);
 	if (idx >= 0 && idx < density_data.size()) {
 		return density_data[idx];
+	}
+	// A Mesh Chunk answers from its read-only sampling grid, when it has one.
+	if (density_data.size() == 0 && idx >= 0 && idx < sampling_grid.size()) {
+		return sampling_grid[idx];
 	}
 	return 0;
 }
@@ -357,8 +362,12 @@ float Chunk::get_density_extended(int x, int y, int z) const {
 	if (x >= 0 && x < chunk_size_x &&
 	    y >= 0 && y < chunk_size_y &&
 	    z >= 0 && z < chunk_size_z) {
-		// A Mesh Chunk has no voxel data; treat it as air for now.
-		if (density_data.size() == 0) return 0.0f;
+		// A Mesh Chunk has no voxel data of its own: answer from its sampling grid
+		// (computed when a neighbour is converted), otherwise treat it as air.
+		if (density_data.size() == 0) {
+			int si = get_voxel_index(x, y, z);
+			return (si < sampling_grid.size()) ? (float)sampling_grid[si] : 0.0f;
+		}
 		return (float)density_data[get_voxel_index(x, y, z)];
 	}
 
@@ -429,7 +438,12 @@ void Chunk::set_authored_mesh(const Ref<Mesh> &mesh) {
 
 Ref<Mesh> Chunk::get_authored_mesh() const { return authored_mesh; }
 bool Chunk::is_mesh_chunk() const { return authored_mesh.is_valid(); }
-void Chunk::clear_authored_mesh() { authored_mesh = Ref<Mesh>(); }
+void Chunk::clear_authored_mesh() {
+	authored_mesh = Ref<Mesh>();
+	sampling_grid = PackedByteArray();  // real voxel data replaces it
+}
+void Chunk::set_sampling_grid(const PackedByteArray &grid) { sampling_grid = grid; }
+bool Chunk::has_sampling_grid() const { return sampling_grid.size() > 0; }
 
 // Depth-based material rule (see initialize_with_noise_and_island for the table).
 // Shared by compute_noise_data and Mesh Source Conversion.

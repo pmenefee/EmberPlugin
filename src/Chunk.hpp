@@ -80,6 +80,11 @@ private:
 	// Mesh Source: the authored mesh that is this chunk's surface, used as-is.
 	// When set, the chunk has no voxel data and build_surface() returns it.
 	Ref<Mesh> authored_mesh;
+
+	// Read-only voxelisation of a Mesh Chunk's authored surface, used only to answer
+	// density queries from neighbouring Voxel Chunks so Marching Cubes seams stay
+	// continuous.  Never rendered, never edited, never saved.  Empty until needed.
+	PackedByteArray sampling_grid;
 	Ref<ArrayMesh> build_debug_normals_mesh(const PackedVector3Array &verts, const PackedVector3Array &norms);
 	Color get_material_color(uint8_t material_type) const;
 
@@ -180,6 +185,9 @@ public:
 	// Conversion: drops the authored mesh so the chunk becomes a normal Voxel Chunk.
 	// The caller supplies density/material data (set_density_data rebuilds the mesh).
 	void  clear_authored_mesh();
+
+	void  set_sampling_grid(const PackedByteArray &grid);
+	bool  has_sampling_grid() const;
 
 	// The depth-below-surface material rule shared by procedural generation and
 	// Conversion: picks a material for a solid voxel from its world position, its

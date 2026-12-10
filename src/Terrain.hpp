@@ -148,6 +148,9 @@ private:
 	// Conversion: voxelises a Mesh Chunk against the whole assembly, assigns
 	// depth-based materials, and turns it into a normal Voxel Chunk (one-way).
 	void    convert_mesh_chunk(Chunk* chunk);
+	// Gives every Mesh Chunk in the 26-neighbourhood of (cx, cy, cz) a (cached)
+	// read-only sampling grid, so a Voxel Chunk there meshes seamlessly against it.
+	void    prepare_mesh_neighbours(int cx, int cy, int cz);
 	void    clear_chunks();
 	void    link_chunk_neighbors();
 	// "This chunk is wanted": the single entry point used by fixed-grid generation
