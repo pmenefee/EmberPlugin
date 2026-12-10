@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Chunk.hpp"
+#include "TerrainMeshSet.hpp"
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -40,6 +41,12 @@ struct PendingChunk {
 	std::vector<uint8_t> material;
 };
 
+// Where a Terrain gets the surface of its chunks.
+enum ChunkSource {
+	CHUNK_SOURCE_VOXEL = 0, // density grid -> Marching Cubes (procedural, unbounded)
+	CHUNK_SOURCE_MESH  = 1, // authored mesh per chunk, used as-is (bounded by the set)
+};
+
 class Terrain : public Node3D {
 	GDCLASS(Terrain, Node3D)
 
@@ -56,6 +63,11 @@ private:
 	int width  = 2;
 	int height = 2;
 	int depth  = 1;
+
+	// Chunk Source: one per Terrain.  In Mesh Source the Terrain Mesh Set defines
+	// which chunks exist (width/height/depth and the island settings are ignored).
+	int                  chunk_source = CHUNK_SOURCE_VOXEL;
+	Ref<TerrainMeshSet>  terrain_mesh_set;
 
 	// Generation settings
 	int seed       = 12345;
@@ -122,7 +134,11 @@ private:
 	void worker_loop();
 	void submit_task(std::function<void()> task);
 
+	// True when chunks stream around the player.  Streaming is a Voxel Source
+	// feature for now; a Mesh Source loads every assigned chunk up front.
+	bool    streaming_active() const;
 	void    generate_chunks();
+	void    spawn_mesh_chunk(int cx, int cy, int cz);
 	void    clear_chunks();
 	void    link_chunk_neighbors();
 	// "This chunk is wanted": the single entry point used by fixed-grid generation
@@ -151,6 +167,9 @@ private:
 	int   get_width() const;        void set_width(int p_width);
 	int   get_height() const;       void set_height(int p_height);
 	int   get_depth() const;        void set_depth(int p_depth);
+	int   get_chunk_source() const;     void set_chunk_source(int p_source);
+	Ref<TerrainMeshSet> get_terrain_mesh_set() const;
+	void  set_terrain_mesh_set(const Ref<TerrainMeshSet> &p_set);
 	int   get_seed() const;         void set_seed(int p_seed);
 	int   get_chunk_size() const;   void set_chunk_size(int p_size);
 	float get_island_radius() const;    void set_island_radius(float p_radius);

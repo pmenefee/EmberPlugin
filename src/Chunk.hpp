@@ -73,9 +73,13 @@ private:
 	//   apply_surface()  — source-independent: installs the mesh, collision, material
 	//                      and debug-normal overlay on the chunk's nodes.
 	void generate_chunk_mesh();
-	Ref<ArrayMesh> build_surface();
-	void apply_surface(const Ref<ArrayMesh> &mesh);
+	Ref<Mesh> build_surface();
+	void apply_surface(const Ref<Mesh> &mesh);
 	Ref<ArrayMesh> build_mesh_from_voxels();
+
+	// Mesh Source: the authored mesh that is this chunk's surface, used as-is.
+	// When set, the chunk has no voxel data and build_surface() returns it.
+	Ref<Mesh> authored_mesh;
 	Ref<ArrayMesh> build_debug_normals_mesh(const PackedVector3Array &verts, const PackedVector3Array &norms);
 	Color get_material_color(uint8_t material_type) const;
 
@@ -166,6 +170,13 @@ public:
 
 	bool get_show_normals() const;
 	void set_show_normals(bool p_show);
+
+	// Mesh Source: makes this a Mesh Chunk whose surface is `mesh`, rendered with its
+	// own normals/colours/UVs/materials.  Drops any voxel data; does not rebuild —
+	// call rebuild_mesh() once the chunk is in the tree.
+	void  set_authored_mesh(const Ref<Mesh> &mesh);
+	Ref<Mesh> get_authored_mesh() const;
+	bool  is_mesh_chunk() const;
 
 	// Cross-LOD density callback — set by Terrain after chunk creation.
 	void set_cross_lod_fn(std::function<float(float, float, float)> fn);

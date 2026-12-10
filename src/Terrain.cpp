@@ -118,11 +118,18 @@ void Terrain::_ready() {
 
 	start_thread_pool();
 
-	if (streaming_mode) {
+	if (streaming_mode && chunk_source == CHUNK_SOURCE_MESH) {
+		UtilityFunctions::push_warning("Terrain: streaming is not supported for the Mesh Source yet; "
+		                               "loading every assigned chunk instead.");
+	}
+
+	if (streaming_active()) {
 		init_streaming();
 	} else {
-		print_line("Terrain: fixed-grid ", width, "x", depth, "x", height,
-		           " chunks, chunk_size=", chunk_size);
+		if (chunk_source == CHUNK_SOURCE_VOXEL) {
+			print_line("Terrain: fixed-grid ", width, "x", depth, "x", height,
+			           " chunks, chunk_size=", chunk_size);
+		}
 		generate_chunks();
 	}
 }
@@ -166,7 +173,7 @@ void Terrain::_process(double delta) {
 		emit_signal("chunk_ready", pc.cx, pc.cy, pc.cz);
 	}
 
-	if (!streaming_mode) {
+	if (!streaming_active()) {
 		// Fixed-grid: stop processing when all chunks are in
 		if (chunks_expected > 0 && chunks_finalized >= chunks_expected) {
 			chunks_expected  = 0;
@@ -230,6 +237,15 @@ void Terrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_depth"),  &Terrain::get_depth);
 	ClassDB::bind_method(D_METHOD("set_depth", "depth"), &Terrain::set_depth);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "depth", PROPERTY_HINT_RANGE, "1,16,1"), "set_depth", "get_depth");
+
+	ClassDB::bind_method(D_METHOD("get_chunk_source"), &Terrain::get_chunk_source);
+	ClassDB::bind_method(D_METHOD("set_chunk_source", "source"), &Terrain::set_chunk_source);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "chunk_source", PROPERTY_HINT_ENUM, "Voxel,Mesh"), "set_chunk_source", "get_chunk_source");
+
+	ClassDB::bind_method(D_METHOD("get_terrain_mesh_set"), &Terrain::get_terrain_mesh_set);
+	ClassDB::bind_method(D_METHOD("set_terrain_mesh_set", "mesh_set"), &Terrain::set_terrain_mesh_set);
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "terrain_mesh_set", PROPERTY_HINT_RESOURCE_TYPE, "TerrainMeshSet"),
+	             "set_terrain_mesh_set", "get_terrain_mesh_set");
 
 	ClassDB::bind_method(D_METHOD("get_seed"),   &Terrain::get_seed);
 	ClassDB::bind_method(D_METHOD("set_seed", "seed"), &Terrain::set_seed);
@@ -338,11 +354,36 @@ void Terrain::resolve_or_create_world() {
 // ---------------------------------------------------------------------------
 // Chunk generation — fixed-grid mode
 // ---------------------------------------------------------------------------
+bool Terrain::streaming_active() const {
+	return streaming_mode && chunk_source == CHUNK_SOURCE_VOXEL;
+}
+
 void Terrain::generate_chunks() {
 	clear_chunks();
 
 	chunks_expected  = 0;
 	chunks_finalized = 0;
+
+	if (chunk_source == CHUNK_SOURCE_MESH) {
+		// Mesh Source: the set defines which chunks exist.  Chunks are built
+		// synchronously on the main thread (there is no noise to compute), so
+		// there is nothing to wait for.
+		if (terrain_mesh_set.is_null()) {
+			UtilityFunctions::push_warning("Terrain: chunk_source is Mesh but terrain_mesh_set is not set.");
+		} else {
+			Array coords = terrain_mesh_set->get_chunk_coords();
+			print_line("Terrain: mesh source, ", coords.size(), " assigned chunks, chunk_size=", chunk_size);
+			for (int i = 0; i < coords.size(); ++i) {
+				Vector3i c = coords[i];
+				request_chunk(c.x, c.y, c.z, 0, 1.0f);
+				if (get_chunk_at(c.x, c.y, c.z, 0) != nullptr) {
+					emit_signal("chunk_ready", c.x, c.y, c.z);
+				}
+			}
+		}
+		finish_terrain();
+		return;
+	}
 
 	world_metadata_node = get_world_metadata_node();
 	resolve_or_create_world();
@@ -382,7 +423,38 @@ void Terrain::generate_chunks() {
 // streaming both call it; it decides how the chunk's data is produced.  Today the
 // only Chunk Source is Voxel (noise on a worker thread).
 void Terrain::request_chunk(int cx, int cy, int cz, int lod, float voxel_scale) {
+	if (chunk_source == CHUNK_SOURCE_MESH) {
+		spawn_mesh_chunk(cx, cy, cz);
+		return;
+	}
 	submit_chunk_generation_lod(cx, cy, cz, lod, voxel_scale);
+}
+
+// Mesh Source: creates the Mesh Chunk for an assigned coordinate.  Synchronous —
+// the authored mesh is already a resource, so there is no worker-thread step.
+void Terrain::spawn_mesh_chunk(int cx, int cy, int cz) {
+	if (terrain_mesh_set.is_null()) return;
+	Ref<Mesh> mesh = terrain_mesh_set->get_chunk_mesh(Vector3i(cx, cy, cz));
+	if (mesh.is_null()) return;
+
+	// Authored meshes are in chunk-local space.  A mesh that leaves its chunk's
+	// bounds is allowed (it may be deliberate) but is almost always an authoring
+	// mistake, so say so.
+	const float tol = 0.001f;
+	AABB box = mesh->get_aabb();
+	Vector3 lo = box.position;
+	Vector3 hi = box.position + box.size;
+	if (lo.x < -tol || lo.y < -tol || lo.z < -tol ||
+	    hi.x > chunk_size + tol || hi.y > chunk_size + tol || hi.z > chunk_size + tol) {
+		UtilityFunctions::push_warning(String("Terrain: mesh for chunk (")
+		    + String::num_int64(cx) + ", " + String::num_int64(cy) + ", " + String::num_int64(cz)
+		    + ") extends outside the chunk bounds [0, " + String::num_int64(chunk_size)
+		    + "]; it is used as authored.");
+	}
+
+	Chunk* chunk = make_chunk_node(cx, cy, cz, 0, 1.0f);
+	chunk->set_authored_mesh(mesh);
+	attach_chunk(chunk, cx, cy, cz, 0);
 }
 
 void Terrain::submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float voxel_scale) {
@@ -452,7 +524,7 @@ void Terrain::attach_chunk(Chunk* chunk, int cx, int cy, int cz, int lod) {
 
 	// In streaming mode: link neighbors immediately and build this chunk's mesh.
 	// In fixed-grid mode: finish_terrain() does a single batch link + rebuild.
-	if (streaming_mode) {
+	if (streaming_active()) {
 		link_new_chunk(chunk, cx, cy, cz, lod);
 		// For LOD 2+: hide the individual mesh and let the merged mesh show it.
 		if (lod >= MERGE_LOD_MIN) {
@@ -529,7 +601,7 @@ void Terrain::link_new_chunk(Chunk* chunk, int cx, int cy, int cz, int lod) {
 
 // Called once the initial batch is done (fixed-grid or first streaming pass).
 void Terrain::finish_terrain() {
-	if (!streaming_mode) {
+	if (!streaming_active()) {
 		print_line("Terrain: linking neighbors and building meshes...");
 		link_chunk_neighbors();
 		for (auto& [key, chunk] : chunk_map) {
@@ -785,6 +857,9 @@ void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, in
 
 	for (auto& [key, chunk] : chunk_map) {
 		if (chunk == nullptr) continue;
+		// Authored (Mesh Source) chunks have no voxels to edit; they stay static
+		// until Conversion to a Voxel Chunk is implemented.
+		if (chunk->is_mesh_chunk()) continue;
 
 		int   lod = chunk->get_lod_level();
 		float vs  = (float)(1 << lod);
@@ -939,7 +1014,7 @@ void Terrain::regenerate_terrain() {
 		std::lock_guard<std::mutex> lock(task_mutex);
 		while (!task_queue.empty()) task_queue.pop();
 	}
-	if (streaming_mode) {
+	if (streaming_active()) {
 		clear_chunks();
 		init_streaming();
 	} else {
@@ -966,6 +1041,18 @@ int  Terrain::get_depth()  const { return depth; }
 void Terrain::set_depth(int p_depth) {
 	depth = p_depth;
 	if (is_inside_tree() && !streaming_mode) regenerate_terrain();
+}
+
+int  Terrain::get_chunk_source() const { return chunk_source; }
+void Terrain::set_chunk_source(int p_source) {
+	chunk_source = (p_source == CHUNK_SOURCE_MESH) ? CHUNK_SOURCE_MESH : CHUNK_SOURCE_VOXEL;
+	if (is_inside_tree()) regenerate_terrain();
+}
+
+Ref<TerrainMeshSet> Terrain::get_terrain_mesh_set() const { return terrain_mesh_set; }
+void Terrain::set_terrain_mesh_set(const Ref<TerrainMeshSet> &p_set) {
+	terrain_mesh_set = p_set;
+	if (is_inside_tree() && chunk_source == CHUNK_SOURCE_MESH) regenerate_terrain();
 }
 
 int  Terrain::get_seed()   const { return seed; }

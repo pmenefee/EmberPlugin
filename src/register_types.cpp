@@ -2,6 +2,7 @@
 
 #include "Terrain.hpp"
 #include "Chunk.hpp"
+#include "TerrainMeshSet.hpp"
 #include "godot/nodes/WorldGeneratorNode.hpp"
 #include "godot/nodes/WorldMetadataNode.hpp"
 #include <gdextension_interface.h>
@@ -20,6 +21,7 @@ void initialize_gdextension_types(ModuleInitializationLevel p_level)
 	// Register your classes here, so they are available in the Godot editor and engine
 	GDREGISTER_CLASS(Terrain)
 	GDREGISTER_CLASS(Chunk)
+	GDREGISTER_CLASS(TerrainMeshSet)
 	GDREGISTER_CLASS(ember::bridge::nodes::WorldMetadataNode)
 	GDREGISTER_CLASS(ember::bridge::nodes::WorldGeneratorNode)
 }

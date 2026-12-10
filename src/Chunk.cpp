@@ -36,7 +36,8 @@ void Chunk::_ready() {
 	// Auto-initialise only when placed standalone (no data pre-loaded by Terrain).
 	// When Terrain sets density/material before add_child(), skip the default fill
 	// so we don't overwrite the async-computed voxel data.
-	if (density_data.size() == 0) {
+	// Mesh Chunks have no voxel data by design and must not be filled with noise.
+	if (density_data.size() == 0 && authored_mesh.is_null()) {
 		initialize_with_noise(12345);
 		rebuild_mesh();
 	}
@@ -237,13 +238,16 @@ void Chunk::generate_chunk_mesh() {
 }
 
 // The Chunk Source-dependent step: produces this chunk's surface mesh.
-Ref<ArrayMesh> Chunk::build_surface() {
+Ref<Mesh> Chunk::build_surface() {
+	if (authored_mesh.is_valid()) {
+		return authored_mesh;
+	}
 	return build_mesh_from_voxels();
 }
 
 // The source-independent step: installs `mesh` on the chunk's nodes (visual
 // instance, collision shape, material, debug-normal overlay).
-void Chunk::apply_surface(const Ref<ArrayMesh> &mesh) {
+void Chunk::apply_surface(const Ref<Mesh> &mesh) {
 	// Create the MeshInstance3D on first call.
 	if (chunk_mesh == nullptr) {
 		chunk_mesh = memnew(MeshInstance3D);
@@ -251,6 +255,27 @@ void Chunk::apply_surface(const Ref<ArrayMesh> &mesh) {
 	}
 
 	chunk_mesh->set_mesh(mesh);
+
+	if (authored_mesh.is_valid()) {
+		// Authored surface: collide with its triangles (the mesh may be indexed),
+		// keep its own materials, and skip the voxel-only debug overlay.
+		if (collision_shape != nullptr) {
+			PackedVector3Array faces = mesh->get_faces();
+			if (faces.size() > 0) {
+				Ref<ConcavePolygonShape3D> shape;
+				shape.instantiate();
+				shape->set_faces(faces);
+				collision_shape->set_shape(shape);
+			} else {
+				collision_shape->set_shape(Ref<Shape3D>());
+			}
+		}
+		chunk_mesh->set_material_override(Ref<Material>());
+		if (debug_mesh != nullptr) {
+			debug_mesh->set_mesh(Ref<ArrayMesh>());
+		}
+		return;
+	}
 
 	// Rebuild the physics collision shape to match the new mesh.
 	// The Marching Cubes mesh is non-indexed (every 3 consecutive vertices form
@@ -386,6 +411,17 @@ float Chunk::get_density_extended(int x, int y, int z) const {
 void Chunk::set_cross_lod_fn(std::function<float(float, float, float)> fn) {
 	cross_lod_fn = std::move(fn);
 }
+
+void Chunk::set_authored_mesh(const Ref<Mesh> &mesh) {
+	authored_mesh = mesh;
+	if (mesh.is_valid()) {
+		density_data = PackedByteArray();
+		material_data = PackedByteArray();
+	}
+}
+
+Ref<Mesh> Chunk::get_authored_mesh() const { return authored_mesh; }
+bool Chunk::is_mesh_chunk() const { return authored_mesh.is_valid(); }
 
 // Returns the most common solid material among the 8 corners of the 2×2×2 cell
 // rooted at (x, y, z).  Used to assign vertex colour to Marching Cubes triangles.
