@@ -233,13 +233,23 @@ bool Chunk::is_neighbor_solid(int nx, int ny, int nz) const {
 
 // Top-level entry point: (re)builds the visual mesh and collision shape.
 void Chunk::generate_chunk_mesh() {
+	apply_surface(build_surface());
+}
+
+// The Chunk Source-dependent step: produces this chunk's surface mesh.
+Ref<ArrayMesh> Chunk::build_surface() {
+	return build_mesh_from_voxels();
+}
+
+// The source-independent step: installs `mesh` on the chunk's nodes (visual
+// instance, collision shape, material, debug-normal overlay).
+void Chunk::apply_surface(const Ref<ArrayMesh> &mesh) {
 	// Create the MeshInstance3D on first call.
 	if (chunk_mesh == nullptr) {
 		chunk_mesh = memnew(MeshInstance3D);
 		add_child(chunk_mesh);
 	}
 
-	Ref<ArrayMesh> mesh = build_mesh_from_voxels();
 	chunk_mesh->set_mesh(mesh);
 
 	// Rebuild the physics collision shape to match the new mesh.

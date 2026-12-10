@@ -1,0 +1,4 @@
+Chunk_0_0_0_0 faces=1536 hash=3357251135 surfaces=1
+Chunk_0_0_0_1 faces=2976 hash=2464062686 surfaces=1
+Chunk_0_1_0_0 faces=2976 hash=2847546835 surfaces=1
+Chunk_0_1_0_1 faces=4323 hash=2750026560 surfaces=1

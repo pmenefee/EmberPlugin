@@ -1,6 +1,7 @@
 #include "Terrain.hpp"
 #include "godot/nodes/WorldMetadataNode.hpp"
 #include <godot_cpp/core/print_string.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -129,14 +130,29 @@ void Terrain::_ready() {
 void Terrain::_exit_tree() {
 	set_process(false);
 	stop_thread_pool();
+
+	// Flush any in-memory modifications that never left the streaming radius.
+	if (world_metadata_node != nullptr && !world_id.is_empty()) {
+		for (uint64_t key : dirty_chunk_keys) {
+			auto it = chunk_map.find(key);
+			if (it != chunk_map.end() && it->second != nullptr) {
+				save_chunk_to_db(it->second);
+			}
+		}
+		dirty_chunk_keys.clear();
+	}
 }
 
 void Terrain::_process(double delta) {
 	// Drain completed chunk results from worker threads
+	// Drain up to MAX_FINALIZE_PER_FRAME results per tick so a large burst of
+	// completed worker threads never freezes the main thread for a full frame.
+	static constexpr int MAX_FINALIZE_PER_FRAME = 4;
 	std::vector<PendingChunk> ready;
+	ready.reserve(MAX_FINALIZE_PER_FRAME);
 	{
 		std::lock_guard<std::mutex> lock(results_mutex);
-		while (!pending_results.empty()) {
+		while (!pending_results.empty() && (int)ready.size() < MAX_FINALIZE_PER_FRAME) {
 			ready.push_back(std::move(pending_results.front()));
 			pending_results.pop();
 		}
@@ -284,6 +300,42 @@ void Terrain::_bind_methods() {
 }
 
 // ---------------------------------------------------------------------------
+// World resolution — ensure a valid world_id before any chunk work
+// ---------------------------------------------------------------------------
+void Terrain::resolve_or_create_world() {
+	if (world_metadata_node == nullptr) return;
+
+	// Verify any preset world_id is actually in the DB.
+	if (!world_id.is_empty()) {
+		Dictionary w = world_metadata_node->get_world(world_id);
+		if (w.has("id")) {
+			print_line("Terrain: using world '", world_id, "'");
+			return;
+		}
+		print_line("Terrain: world_id '", world_id, "' not found in DB — searching for existing world");
+		world_id = "";  // clear so adopt-path runs below
+	}
+
+	// Try to adopt the first world already in the DB.
+	PackedStringArray ids = world_metadata_node->list_world_ids();
+	if (ids.size() > 0) {
+		world_id = ids[0];
+		print_line("Terrain: adopted existing world '", world_id, "'");
+		return;
+	}
+
+	// No worlds exist — create one.
+	print_line("Terrain: no worlds in DB — creating new world");
+	Dictionary result = world_metadata_node->create_world(seed, width, height, depth);
+	if (result.has("id")) {
+		world_id = result["id"];
+		print_line("Terrain: created world '", world_id, "'");
+	} else {
+		print_line("Terrain: WARNING — failed to create world in DB, running without persistence");
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Chunk generation — fixed-grid mode
 // ---------------------------------------------------------------------------
 void Terrain::generate_chunks() {
@@ -293,6 +345,7 @@ void Terrain::generate_chunks() {
 	chunks_finalized = 0;
 
 	world_metadata_node = get_world_metadata_node();
+	resolve_or_create_world();
 
 	print_line("Terrain: queuing ", width * height * depth, " chunks...");
 
@@ -315,7 +368,7 @@ void Terrain::generate_chunks() {
 		}
 
 		chunks_expected++;
-		submit_chunk_generation(cx, cy, cz);
+		request_chunk(cx, cy, cz, 0, 1.0f);
 	}}}
 
 	if (chunks_expected > 0) {
@@ -325,8 +378,11 @@ void Terrain::generate_chunks() {
 	}
 }
 
-void Terrain::submit_chunk_generation(int cx, int cy, int cz) {
-	submit_chunk_generation_lod(cx, cy, cz, 0, 1.0f);
+// The single entry point for "this chunk is wanted".  Fixed-grid generation and
+// streaming both call it; it decides how the chunk's data is produced.  Today the
+// only Chunk Source is Voxel (noise on a worker thread).
+void Terrain::request_chunk(int cx, int cy, int cz, int lod, float voxel_scale) {
+	submit_chunk_generation_lod(cx, cy, cz, lod, voxel_scale);
 }
 
 void Terrain::submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float voxel_scale) {
@@ -353,22 +409,63 @@ void Terrain::submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float
 	});
 }
 
-// Called on the main thread — creates the Chunk node and adds it to the scene.
-// In streaming mode, also does incremental neighbor linking and mesh build.
-void Terrain::finalize_chunk(PendingChunk pc) {
+// Creates and configures a Chunk node (identity, size, transform, cross-LOD
+// sampler) without adding it to the scene.  The caller fills in the chunk's data
+// and then calls attach_chunk(): data must be set BEFORE the chunk enters the tree,
+// because Chunk::_ready() fills an empty chunk with default noise.
+Chunk* Terrain::make_chunk_node(int cx, int cy, int cz, int lod, float voxel_scale) {
 	Chunk* chunk = memnew(Chunk);
-	chunk->set_chunk_pos_x(pc.cx);
-	chunk->set_chunk_pos_y(pc.cy);
-	chunk->set_chunk_pos_z(pc.cz);
+	chunk->set_chunk_pos_x(cx);
+	chunk->set_chunk_pos_y(cy);
+	chunk->set_chunk_pos_z(cz);
 	chunk->set_chunk_size_x(chunk_size);
 	chunk->set_chunk_size_y(chunk_size);
 	chunk->set_chunk_size_z(chunk_size);
-	chunk->set_lod_level(pc.lod);
+	chunk->set_lod_level(lod);
 	chunk->set_name(String("Chunk_")
-	    + String::num_int64(pc.lod) + "_"
-	    + String::num_int64(pc.cx)  + "_"
-	    + String::num_int64(pc.cy)  + "_"
-	    + String::num_int64(pc.cz));
+	    + String::num_int64(lod) + "_"
+	    + String::num_int64(cx)  + "_"
+	    + String::num_int64(cy)  + "_"
+	    + String::num_int64(cz));
+
+	float world_x = (float)cx * chunk_size * voxel_scale;
+	float world_y = (float)cy * chunk_size * voxel_scale;
+	float world_z = (float)cz * chunk_size * voxel_scale;
+	chunk->set_position(Vector3(world_x, world_y, world_z));
+	if (voxel_scale != 1.0f) {
+		chunk->set_scale(Vector3(voxel_scale, voxel_scale, voxel_scale));
+	}
+
+	// Provide a world-space density sampler so get_density_extended can cross
+	// LOD band boundaries instead of clamping at transition seams.
+	chunk->set_cross_lod_fn([this](float wx, float wy, float wz) {
+		return sample_density_world(wx, wy, wz);
+	});
+	return chunk;
+}
+
+// Adds a filled chunk to the scene and registers it.  In streaming mode, also
+// does incremental neighbor linking and mesh build.
+void Terrain::attach_chunk(Chunk* chunk, int cx, int cy, int cz, int lod) {
+	chunk_container->add_child(chunk);
+	chunk_map[chunk_key(cx, cy, cz, lod)] = chunk;
+
+	// In streaming mode: link neighbors immediately and build this chunk's mesh.
+	// In fixed-grid mode: finish_terrain() does a single batch link + rebuild.
+	if (streaming_mode) {
+		link_new_chunk(chunk, cx, cy, cz, lod);
+		// For LOD 2+: hide the individual mesh and let the merged mesh show it.
+		if (lod >= MERGE_LOD_MIN) {
+			chunk->set_mesh_visible(false);
+			merged_dirty[lod] = true;
+		}
+	}
+}
+
+// Called on the main thread with a worker's noise result: creates the Chunk,
+// fills its voxel data, and attaches it.
+void Terrain::finalize_chunk(PendingChunk pc) {
+	Chunk* chunk = make_chunk_node(pc.cx, pc.cy, pc.cz, pc.lod, pc.voxel_scale);
 
 	PackedByteArray density_pba, material_pba;
 	density_pba.resize((int)pc.density.size());
@@ -378,37 +475,7 @@ void Terrain::finalize_chunk(PendingChunk pc) {
 	chunk->set_density_data(density_pba);
 	chunk->set_material_data(material_pba);
 
-	if (world_metadata_node != nullptr && !world_id.is_empty()) {
-		save_chunk_to_db(chunk);
-	}
-
-	float world_x = (float)pc.cx * chunk_size * pc.voxel_scale;
-	float world_y = (float)pc.cy * chunk_size * pc.voxel_scale;
-	float world_z = (float)pc.cz * chunk_size * pc.voxel_scale;
-	chunk->set_position(Vector3(world_x, world_y, world_z));
-	if (pc.voxel_scale != 1.0f) {
-		chunk->set_scale(Vector3(pc.voxel_scale, pc.voxel_scale, pc.voxel_scale));
-	}
-
-	// Provide a world-space density sampler so get_density_extended can cross
-	// LOD band boundaries instead of clamping at transition seams.
-	chunk->set_cross_lod_fn([this](float wx, float wy, float wz) {
-		return sample_density_world(wx, wy, wz);
-	});
-
-	chunk_container->add_child(chunk);
-	chunk_map[chunk_key(pc.cx, pc.cy, pc.cz, pc.lod)] = chunk;
-
-	// In streaming mode: link neighbors immediately and build this chunk's mesh.
-	// In fixed-grid mode: finish_terrain() does a single batch link + rebuild.
-	if (streaming_mode) {
-		link_new_chunk(chunk, pc.cx, pc.cy, pc.cz, pc.lod);
-		// For LOD 2+: hide the individual mesh and let the merged mesh show it.
-		if (pc.lod >= MERGE_LOD_MIN) {
-			chunk->set_mesh_visible(false);
-			merged_dirty[pc.lod] = true;
-		}
-	}
+	attach_chunk(chunk, pc.cx, pc.cy, pc.cz, pc.lod);
 }
 
 // Incrementally links a newly placed chunk to its existing same-LOD neighbors
@@ -490,9 +557,27 @@ void Terrain::init_streaming() {
 	chunks_finalized = 0;
 	pending_keys.clear();
 
-	if (!player_path.is_empty()) {
-		Node* n = get_node_or_null(player_path);
-		if (n) player_node = Object::cast_to<Node3D>(n);
+	world_metadata_node = get_world_metadata_node();
+	resolve_or_create_world();
+
+	if (player_path.is_empty()) {
+		UtilityFunctions::push_error("Terrain: streaming_mode is enabled but player_path is not set. "
+		           "Set the player_path property to a Node3D in the Inspector, then restart.");
+		return;
+	}
+
+	Node* n = get_node_or_null(player_path);
+	if (!n) {
+		UtilityFunctions::push_error(String("Terrain: streaming_mode is enabled but player_path '") +
+		           String(player_path) + "' did not resolve to a node. "
+		           "Check that the path is correct and the node exists in the scene.");
+		return;
+	}
+	player_node = Object::cast_to<Node3D>(n);
+	if (!player_node) {
+		UtilityFunctions::push_error(String("Terrain: player_path '") + String(player_path) +
+		           "' resolved to a node that is not a Node3D.");
+		return;
 	}
 
 	set_process(true);
@@ -537,7 +622,7 @@ void Terrain::update_streaming(const Vector3& player_pos) {
 		for (uint64_t key : desired) {
 			if (chunk_map.count(key) == 0 && pending_keys.count(key) == 0) {
 				pending_keys.insert(key);
-				submit_chunk_generation_lod(
+				request_chunk(
 				    key_cx(key), key_cy(key), key_cz(key), lod, vs);
 			}
 		}
@@ -577,7 +662,9 @@ void Terrain::unload_chunk_by_key(uint64_t key) {
 	}
 
 	if (world_metadata_node != nullptr && !world_id.is_empty()) {
-		save_chunk_to_db(chunk);
+		if (dirty_chunk_keys.erase(key) > 0) {
+			save_chunk_to_db(chunk);
+		}
 	}
 
 	chunk->queue_free();
@@ -598,6 +685,7 @@ void Terrain::clear_chunks() {
 		while (!pending_results.empty()) pending_results.pop();
 	}
 	pending_keys.clear();
+	dirty_chunk_keys.clear();
 	for (auto& [key, chunk] : chunk_map) {
 		if (chunk != nullptr) chunk->queue_free();
 	}
@@ -673,8 +761,10 @@ void Terrain::save_chunk_to_db(Chunk* chunk) {
 	    chunk->get_density_data(),
 	    chunk->get_material_data());
 
-	if (result.has("success") && (bool)result["success"]) {
-		print_line("Terrain: saved chunk to DB");
+	if (!result.has("success") || !(bool)result["success"]) {
+		print_line("Terrain: failed to save chunk (",
+		    chunk->get_chunk_pos_x(), ",", chunk->get_chunk_pos_y(), ",", chunk->get_chunk_pos_z(),
+		    ") to DB");
 	}
 }
 
@@ -736,6 +826,7 @@ void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, in
 		}
 
 		if (modified) {
+			dirty_chunk_keys.insert(key);
 			to_rebuild.insert(key);
 			// Boundary cells in face-neighbors sample this chunk's voxels via
 			// get_density_extended, so those meshes must also be regenerated.

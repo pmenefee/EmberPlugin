@@ -1,7 +1,6 @@
 #include "doctest.h"
 
 #include "world/gen/WorldGeneratorAlgorithms.hpp"
-#include 
 
 #include <stddef.h>
 #include <time.h>

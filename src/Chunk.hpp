@@ -67,7 +67,14 @@ private:
 	bool use_material_colors = true;
 
 	// Mesh generation (private)
+	//
+	// generate_chunk_mesh() = build_surface() + apply_surface().
+	//   build_surface()  — the Chunk Source-dependent step: produces the chunk's mesh.
+	//   apply_surface()  — source-independent: installs the mesh, collision, material
+	//                      and debug-normal overlay on the chunk's nodes.
 	void generate_chunk_mesh();
+	Ref<ArrayMesh> build_surface();
+	void apply_surface(const Ref<ArrayMesh> &mesh);
 	Ref<ArrayMesh> build_mesh_from_voxels();
 	Ref<ArrayMesh> build_debug_normals_mesh(const PackedVector3Array &verts, const PackedVector3Array &norms);
 	Color get_material_color(uint8_t material_type) const;

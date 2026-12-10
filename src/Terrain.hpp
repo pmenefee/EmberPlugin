@@ -111,6 +111,8 @@ private:
 	float    lod_radii[4]            = {64.0f, 256.0f, 512.0f, 1024.0f};
 	int      stream_height_chunks    = 3;
 	std::unordered_set<uint64_t> pending_keys;
+	// Keys of chunks that have been locally modified and need saving on unload.
+	std::unordered_set<uint64_t> dirty_chunk_keys;
 
 	// --- Helpers ---
 	static uint64_t chunk_key(int cx, int cy, int cz, int lod = 0);
@@ -123,12 +125,19 @@ private:
 	void    generate_chunks();
 	void    clear_chunks();
 	void    link_chunk_neighbors();
-	void    submit_chunk_generation(int cx, int cy, int cz);
+	// "This chunk is wanted": the single entry point used by fixed-grid generation
+	// and streaming.  Decides how the chunk's data is produced.
+	void    request_chunk(int cx, int cy, int cz, int lod, float voxel_scale);
 	void    submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float voxel_scale);
+	// Chunk assembly, split so each Chunk Source can fill a chunk its own way:
+	//   make_chunk_node -> (fill data) -> attach_chunk
+	Chunk*  make_chunk_node(int cx, int cy, int cz, int lod, float voxel_scale);
+	void    attach_chunk(Chunk* chunk, int cx, int cy, int cz, int lod);
 	void    finalize_chunk(PendingChunk pc);
 	void    link_new_chunk(Chunk* chunk, int cx, int cy, int cz, int lod);
 	void    finish_terrain();
 
+	void    resolve_or_create_world();
 	void    init_streaming();
 	void    update_streaming(const Vector3& player_pos);
 	void    unload_chunk_by_key(uint64_t key);
