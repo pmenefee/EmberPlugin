@@ -3,6 +3,7 @@
 #include "Chunk.hpp"
 #include "TerrainMeshSet.hpp"
 #include "meshsource/MeshVoxeliser.hpp"
+#include "meshsource/MeshValidator.hpp"
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -152,6 +153,9 @@ private:
 	void    prepare_mesh_neighbours(int cx, int cy, int cz);
 	// Voxelises one Mesh Chunk into its read-only sampling grid (cached).
 	void    ensure_sampling_grid(Chunk* mesh_chunk);
+	// Logs a warning (never an error, never blocks loading) when the Terrain Mesh
+	// Set's assembly is not watertight or adjacent meshes' borders do not match.
+	void    warn_if_mesh_set_invalid();
 	bool    has_voxel_neighbour(int cx, int cy, int cz) const;
 	void    clear_chunks();
 	void    link_chunk_neighbors();
@@ -217,6 +221,13 @@ public:
 	virtual void _process(double delta) override;
 	virtual void _exit_tree() override;
 	void regenerate_terrain();
+
+	// Mesh Source: checks the Terrain Mesh Set.  Returns
+	//   { watertight: bool, open_edges: int, border_open_edges: int, samples: PackedVector3Array }
+	// where open edges are edges that do not close up, border_open_edges are the ones
+	// on a chunk border (adjacent meshes whose boundary vertices do not coincide) and
+	// samples are world positions of some of them.  Advisory only.
+	Dictionary validate_mesh_set();
 
 	// Modifies all voxels within a sphere in world space, then rebuilds affected chunks.
 	// density_val: 0 = air (dig), 255 = fully solid (build). material_val: see material table.

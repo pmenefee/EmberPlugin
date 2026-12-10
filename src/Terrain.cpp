@@ -223,6 +223,7 @@ void Terrain::_bind_methods() {
 	ADD_SIGNAL(MethodInfo("terrain_ready"));
 
 	ClassDB::bind_method(D_METHOD("regenerate_terrain"), &Terrain::regenerate_terrain);
+	ClassDB::bind_method(D_METHOD("validate_mesh_set"), &Terrain::validate_mesh_set);
 	ClassDB::bind_method(
 	    D_METHOD("modify_sphere", "world_pos", "radius", "density", "material"),
 	    &Terrain::modify_sphere);
@@ -377,6 +378,7 @@ void Terrain::generate_chunks() {
 		} else {
 			Array coords = terrain_mesh_set->get_chunk_coords();
 			print_line("Terrain: mesh source, ", coords.size(), " assigned chunks, chunk_size=", chunk_size);
+			warn_if_mesh_set_invalid();
 			for (int i = 0; i < coords.size(); ++i) {
 				Vector3i c = coords[i];
 				request_chunk(c.x, c.y, c.z, 0, 1.0f);
@@ -532,6 +534,39 @@ void Terrain::prepare_mesh_neighbours(int cx, int cy, int cz) {
 			}
 		}
 	}
+}
+
+Dictionary Terrain::validate_mesh_set() {
+	Dictionary result;
+	result["watertight"] = true;
+	result["open_edges"] = 0;
+	result["border_open_edges"] = 0;
+	result["samples"] = PackedVector3Array();
+
+	const ember::meshsource::TriangleAssembly* assembly = get_mesh_assembly();
+	if (assembly == nullptr) return result;
+
+	ember::meshsource::ValidationReport report = ember::meshsource::validate_assembly(*assembly);
+	PackedVector3Array samples;
+	for (const auto& s : report.samples) samples.push_back(Vector3(s.x, s.y, s.z));
+	result["watertight"]        = report.watertight();
+	result["open_edges"]        = (int64_t)report.open_edges;
+	result["border_open_edges"] = (int64_t)report.border_open_edges;
+	result["samples"]           = samples;
+	return result;
+}
+
+void Terrain::warn_if_mesh_set_invalid() {
+	Dictionary r = validate_mesh_set();
+	if ((bool)r["watertight"]) return;
+
+	PackedVector3Array samples = r["samples"];
+	String where = samples.size() > 0 ? String(" First open edge near ") + String(Variant(samples[0])) + "." : String();
+	UtilityFunctions::push_warning(String("Terrain: the Terrain Mesh Set is not watertight: ")
+	    + String::num_int64((int64_t)r["open_edges"]) + " open edge(s), "
+	    + String::num_int64((int64_t)r["border_open_edges"]) + " of them on chunk borders where adjacent meshes' "
+	    "boundary vertices do not coincide." + where
+	    + " Rendering and collision are unaffected, but deforming (Conversion) may classify solid and air wrongly.");
 }
 
 void Terrain::ensure_sampling_grid(Chunk* mesh_chunk) {
@@ -784,6 +819,7 @@ void Terrain::init_streaming() {
 
 	world_metadata_node = get_world_metadata_node();
 	resolve_or_create_world();
+	if (chunk_source == CHUNK_SOURCE_MESH) warn_if_mesh_set_invalid();
 
 	if (player_path.is_empty()) {
 		UtilityFunctions::push_error("Terrain: streaming_mode is enabled but player_path is not set. "

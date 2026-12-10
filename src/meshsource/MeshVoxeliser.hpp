@@ -50,6 +50,8 @@ public:
 
 	int chunk_size() const { return chunk_size_; }
 	size_t triangle_count() const { return triangles_.size(); }
+	// Every triangle in the assembly, in world space.
+	const std::vector<Triangle> &triangles() const { return triangles_; }
 
 private:
 	// Appends the y of every triangle crossing the vertical line at (px, pz).

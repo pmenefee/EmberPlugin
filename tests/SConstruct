@@ -24,7 +24,9 @@ native_test_sources = [
     os.path.join(repo_root, "tests", "native", "doctest_main.cpp"),
     os.path.join(repo_root, "tests", "native", "world_generator_service_test.cpp"),
     os.path.join(repo_root, "tests", "native", "mesh_voxeliser_test.cpp"),
+    os.path.join(repo_root, "tests", "native", "mesh_validator_test.cpp"),
     os.path.join(repo_root, "src", "meshsource", "MeshVoxeliser.cpp"),
+    os.path.join(repo_root, "src", "meshsource", "MeshValidator.cpp"),
 ]
 
 native_output_dir = os.path.join(repo_root, env.get('native_test_output_dir', 'tests/bin'))
