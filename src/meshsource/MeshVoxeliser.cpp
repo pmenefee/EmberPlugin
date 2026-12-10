@@ -88,8 +88,12 @@ void TriangleAssembly::collect_hits(double px, double pz, std::vector<double> &h
 	}
 }
 
-std::vector<uint8_t> TriangleAssembly::voxelize(int cx, int cy, int cz, int sx, int sy, int sz) const {
+std::vector<uint8_t> TriangleAssembly::voxelize(int cx, int cy, int cz, int sx, int sy, int sz,
+		std::vector<float> *depth_out) const {
 	std::vector<uint8_t> density((size_t)sx * sy * sz, 0);
+	if (depth_out) {
+		depth_out->assign(density.size(), 0.0f);
+	}
 	if (triangles_.empty() || sx <= 0 || sy <= 0 || sz <= 0) {
 		return density;
 	}
@@ -111,9 +115,16 @@ std::vector<uint8_t> TriangleAssembly::voxelize(int cx, int cy, int cz, int sx, 
 			for (int y = 0; y < sy; ++y) {
 				const double py = oy + y + kEpsY;
 				// Crossings strictly above the sample point.
-				const size_t above = (size_t)(hits.end() - std::upper_bound(hits.begin(), hits.end(), py));
+				auto first_above = std::upper_bound(hits.begin(), hits.end(), py);
+				const size_t above = (size_t)(hits.end() - first_above);
 				if (above & 1u) {
-					density[(size_t)x + (size_t)y * sx + (size_t)z * sx * sy] = 255;
+					const size_t index = (size_t)x + (size_t)y * sx + (size_t)z * sx * sy;
+					density[index] = 255;
+					if (depth_out) {
+						// An odd count means the nearest crossing above is where this
+						// solid ends: that is the surface the point is "below".
+						(*depth_out)[index] = (float)(*first_above - py);
+					}
 				}
 			}
 		}

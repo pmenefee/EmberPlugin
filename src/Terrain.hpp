@@ -2,6 +2,7 @@
 
 #include "Chunk.hpp"
 #include "TerrainMeshSet.hpp"
+#include "meshsource/MeshVoxeliser.hpp"
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -20,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -68,6 +70,9 @@ private:
 	// which chunks exist (width/height/depth and the island settings are ignored).
 	int                  chunk_source = CHUNK_SOURCE_VOXEL;
 	Ref<TerrainMeshSet>  terrain_mesh_set;
+	// All of the set's triangles, built lazily on first Conversion.  Voxelising a
+	// chunk needs the whole assembly, not just that chunk's mesh.
+	std::unique_ptr<ember::meshsource::TriangleAssembly> mesh_assembly;
 
 	// Generation settings
 	int seed       = 12345;
@@ -139,6 +144,10 @@ private:
 	bool    streaming_active() const;
 	void    generate_chunks();
 	void    spawn_mesh_chunk(int cx, int cy, int cz);
+	const ember::meshsource::TriangleAssembly* get_mesh_assembly();
+	// Conversion: voxelises a Mesh Chunk against the whole assembly, assigns
+	// depth-based materials, and turns it into a normal Voxel Chunk (one-way).
+	void    convert_mesh_chunk(Chunk* chunk);
 	void    clear_chunks();
 	void    link_chunk_neighbors();
 	// "This chunk is wanted": the single entry point used by fixed-grid generation

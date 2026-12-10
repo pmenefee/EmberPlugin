@@ -457,6 +457,71 @@ void Terrain::spawn_mesh_chunk(int cx, int cy, int cz) {
 	attach_chunk(chunk, cx, cy, cz, 0);
 }
 
+// Builds (once) the triangle assembly of every mesh in the Terrain Mesh Set, in
+// the set's world space.  Voxelising one chunk must see its neighbours' triangles
+// so that caves can cross chunk borders.
+const ember::meshsource::TriangleAssembly* Terrain::get_mesh_assembly() {
+	if (mesh_assembly) return mesh_assembly.get();
+	if (terrain_mesh_set.is_null()) return nullptr;
+
+	auto assembly = std::make_unique<ember::meshsource::TriangleAssembly>(chunk_size);
+	Array coords = terrain_mesh_set->get_chunk_coords();
+	for (int i = 0; i < coords.size(); ++i) {
+		Vector3i c = coords[i];
+		Ref<Mesh> mesh = terrain_mesh_set->get_chunk_mesh(c);
+		if (mesh.is_null()) continue;
+
+		PackedVector3Array faces = mesh->get_faces();  // flat triangle list, chunk-local
+		std::vector<ember::meshsource::Triangle> tris;
+		tris.reserve((size_t)faces.size() / 3);
+		for (int f = 0; f + 2 < faces.size(); f += 3) {
+			ember::meshsource::Triangle t;
+			t.a = { faces[f].x,     faces[f].y,     faces[f].z };
+			t.b = { faces[f + 1].x, faces[f + 1].y, faces[f + 1].z };
+			t.c = { faces[f + 2].x, faces[f + 2].y, faces[f + 2].z };
+			tris.push_back(t);
+		}
+		assembly->add_chunk(c.x, c.y, c.z, tris);
+	}
+	mesh_assembly = std::move(assembly);
+	return mesh_assembly.get();
+}
+
+void Terrain::convert_mesh_chunk(Chunk* chunk) {
+	const ember::meshsource::TriangleAssembly* assembly = get_mesh_assembly();
+	if (assembly == nullptr || chunk == nullptr || !chunk->is_mesh_chunk()) return;
+
+	const int cx = chunk->get_chunk_pos_x();
+	const int cy = chunk->get_chunk_pos_y();
+	const int cz = chunk->get_chunk_pos_z();
+	const int cs = chunk_size;
+
+	std::vector<float> depth;
+	std::vector<uint8_t> density = assembly->voxelize(cx, cy, cz, cs, cs, cs, &depth);
+
+	PackedByteArray density_pba, material_pba;
+	density_pba.resize((int)density.size());
+	material_pba.resize((int)density.size());
+	for (int z = 0; z < cs; ++z) {
+		for (int y = 0; y < cs; ++y) {
+			for (int x = 0; x < cs; ++x) {
+				const int i = x + y * cs + z * cs * cs;
+				density_pba[i] = density[i];
+				material_pba[i] = (density[i] == 0) ? 0
+				    : Chunk::material_for_depth(
+				          (float)(cx * cs + x), (float)(cy * cs + y), (float)(cz * cs + z),
+				          depth[i], seed);
+			}
+		}
+	}
+
+	// One-way: from here on this is an ordinary Voxel Chunk.  set_density_data
+	// rebuilds the surface (and collision) with Marching Cubes.
+	chunk->clear_authored_mesh();
+	chunk->set_material_data(material_pba);
+	chunk->set_density_data(density_pba);
+}
+
 void Terrain::submit_chunk_generation_lod(int cx, int cy, int cz, int lod, float voxel_scale) {
 	int   cs  = chunk_size;
 	int   s   = seed;
@@ -752,6 +817,7 @@ void Terrain::unload_chunk_by_key(uint64_t key) {
 // ---------------------------------------------------------------------------
 void Terrain::clear_chunks() {
 	set_process(false);
+	mesh_assembly.reset();  // the set may have changed; rebuild on next Conversion
 	{
 		std::lock_guard<std::mutex> lock(results_mutex);
 		while (!pending_results.empty()) pending_results.pop();
@@ -846,6 +912,23 @@ ember::bridge::nodes::WorldMetadataNode* Terrain::get_world_metadata_node() {
 	return node ? Object::cast_to<ember::bridge::nodes::WorldMetadataNode>(node) : nullptr;
 }
 
+// True if at least one voxel centre of chunk (cx, cy, cz) lies inside the sphere.
+// Voxel centres sit at +0.5 on each axis, so the nearest centre per axis is found by
+// clamping the sphere centre's voxel index into the chunk.
+static bool sphere_reaches_voxel_centre(int cx, int cy, int cz, int cs, const Vector3& p, float r2) {
+	const int   c[3]  = { cx, cy, cz };
+	const float pp[3] = { p.x, p.y, p.z };
+	float d2 = 0.0f;
+	for (int i = 0; i < 3; ++i) {
+		const float origin = (float)(c[i] * cs);
+		int idx = (int)std::floor(pp[i] - origin);
+		idx = std::max(0, std::min(cs - 1, idx));
+		const float d = origin + (float)idx + 0.5f - pp[i];
+		d2 += d * d;
+	}
+	return d2 <= r2;
+}
+
 // Modifies all voxels within a sphere centred at world_pos, then rebuilds
 // only the affected chunks.  Safe to call from the main thread at any time.
 void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, int material_val) {
@@ -857,10 +940,6 @@ void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, in
 
 	for (auto& [key, chunk] : chunk_map) {
 		if (chunk == nullptr) continue;
-		// Authored (Mesh Source) chunks have no voxels to edit; they stay static
-		// until Conversion to a Voxel Chunk is implemented.
-		if (chunk->is_mesh_chunk()) continue;
-
 		int   lod = chunk->get_lod_level();
 		float vs  = (float)(1 << lod);
 		int   cx  = chunk->get_chunk_pos_x();
@@ -879,6 +958,14 @@ void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, in
 		if (world_pos.x + radius < wmin_x || world_pos.x - radius > wmax_x) continue;
 		if (world_pos.y + radius < wmin_y || world_pos.y - radius > wmax_y) continue;
 		if (world_pos.z + radius < wmin_z || world_pos.z - radius > wmax_z) continue;
+
+		// A Mesh Chunk converts to a Voxel Chunk the first time an edit reaches one of
+		// its voxels; a sphere that merely overlaps its bounds leaves it authored.
+		if (chunk->is_mesh_chunk()) {
+			if (!sphere_reaches_voxel_centre(cx, cy, cz, chunk_size, world_pos, r2)) continue;
+			convert_mesh_chunk(chunk);
+			if (chunk->is_mesh_chunk()) continue;  // conversion unavailable
+		}
 
 		bool modified = false;
 		for (int vz = 0; vz < chunk_size; ++vz) {
@@ -922,6 +1009,7 @@ void Terrain::modify_sphere(Vector3 world_pos, float radius, int density_val, in
 	for (uint64_t key : to_rebuild) {
 		auto it = chunk_map.find(key);
 		if (it != chunk_map.end() && it->second) {
+			if (it->second->is_mesh_chunk()) continue;  // authored surface never changes
 			it->second->rebuild_mesh();
 			int lod = key_lod(key);
 			if (lod >= MERGE_LOD_MIN) merged_needs_rebuild[lod] = true;

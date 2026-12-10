@@ -177,6 +177,14 @@ public:
 	void  set_authored_mesh(const Ref<Mesh> &mesh);
 	Ref<Mesh> get_authored_mesh() const;
 	bool  is_mesh_chunk() const;
+	// Conversion: drops the authored mesh so the chunk becomes a normal Voxel Chunk.
+	// The caller supplies density/material data (set_density_data rebuilds the mesh).
+	void  clear_authored_mesh();
+
+	// The depth-below-surface material rule shared by procedural generation and
+	// Conversion: picks a material for a solid voxel from its world position, its
+	// depth below the surface, and the world seed (ore veins).
+	static uint8_t material_for_depth(float world_x, float world_y, float world_z, float depth, int seed);
 
 	// Cross-LOD density callback — set by Terrain after chunk creation.
 	void set_cross_lod_fn(std::function<float(float, float, float)> fn);

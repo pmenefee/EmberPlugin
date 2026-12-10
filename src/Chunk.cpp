@@ -53,6 +53,7 @@ void Chunk::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("initialize_empty"),    &Chunk::initialize_empty);
 	ClassDB::bind_method(D_METHOD("initialize_with_noise", "seed"), &Chunk::initialize_with_noise);
 	ClassDB::bind_method(D_METHOD("rebuild_mesh"),        &Chunk::rebuild_mesh);
+	ClassDB::bind_method(D_METHOD("is_mesh_chunk"),       &Chunk::is_mesh_chunk);
 
 	// ---- Render material ----
 	// Explicit cast needed for const getter returning a Ref<>.
@@ -290,6 +291,10 @@ void Chunk::apply_surface(const Ref<Mesh> &mesh) {
 			shape->set_faces(vertices);
 			collision_shape->set_shape(shape);
 		}
+	} else if (collision_shape != nullptr) {
+		// No surface (fully carved away, or just converted from an authored mesh):
+		// drop the stale collision shape rather than leave invisible geometry behind.
+		collision_shape->set_shape(Ref<Shape3D>());
 	}
 
 	// Create and cache the vertex-colour material (white albedo so vertex colours
@@ -352,6 +357,8 @@ float Chunk::get_density_extended(int x, int y, int z) const {
 	if (x >= 0 && x < chunk_size_x &&
 	    y >= 0 && y < chunk_size_y &&
 	    z >= 0 && z < chunk_size_z) {
+		// A Mesh Chunk has no voxel data; treat it as air for now.
+		if (density_data.size() == 0) return 0.0f;
 		return (float)density_data[get_voxel_index(x, y, z)];
 	}
 
@@ -422,6 +429,43 @@ void Chunk::set_authored_mesh(const Ref<Mesh> &mesh) {
 
 Ref<Mesh> Chunk::get_authored_mesh() const { return authored_mesh; }
 bool Chunk::is_mesh_chunk() const { return authored_mesh.is_valid(); }
+void Chunk::clear_authored_mesh() { authored_mesh = Ref<Mesh>(); }
+
+// Depth-based material rule (see initialize_with_noise_and_island for the table).
+// Shared by compute_noise_data and Mesh Source Conversion.
+uint8_t Chunk::material_for_depth(float world_x, float world_y, float world_z, float depth, int seed) {
+	uint8_t material;
+	if (world_y < 8.0f) {
+		material = MaterialID::DeepStone;
+	} else if (depth < 1.5f) {
+		material = MaterialID::Soil;
+	} else if (depth < 4.0f) {
+		material = MaterialID::Stone;
+	} else {
+		material = MaterialID::Stone;
+	}
+
+	int px = (int)(world_x * 31 + world_z * 17);
+	int pz = (int)(world_x * 37 + world_z * 19);
+
+	float sn = octave_noise_3d(world_x*0.07f, world_y*0.07f, world_z*0.07f, seed+3000, 2, 0.5f);
+	if (sn > 0.58f && world_y > 24.0f && depth > 1.5f) {
+		const uint8_t shallow[3] = { MaterialID::Coal, MaterialID::Copper, MaterialID::Clay };
+		material = shallow[((unsigned)std::abs(px)) % 3];
+	}
+
+	float mn = octave_noise_3d(world_x*0.05f, world_y*0.05f, world_z*0.05f, seed+4000, 3, 0.6f);
+	if (mn > 0.60f && world_y >= 8.0f && world_y < 32.0f && depth > 2.0f) {
+		material = (((unsigned)std::abs(px)) % 2 == 0) ? MaterialID::Iron : MaterialID::Tin;
+	}
+
+	float dn = octave_noise_3d(world_x*0.04f, world_y*0.04f, world_z*0.04f, seed+5000, 3, 0.6f);
+	if (dn > 0.63f && world_y < 16.0f) {
+		const uint8_t deep[3] = { MaterialID::Gold, MaterialID::Silver, MaterialID::Gemstone };
+		material = deep[((unsigned)std::abs(pz)) % 3];
+	}
+	return material;
+}
 
 // Returns the most common solid material among the 8 corners of the 2×2×2 cell
 // rooted at (x, y, z).  Used to assign vertex colour to Marching Cubes triangles.
@@ -763,36 +807,7 @@ void Chunk::compute_noise_data(
 				if (world_y < terrain_height) {
 					density = 255;
 					float depth = terrain_height - world_y;
-
-					if (world_y < 8.0f) {
-						material = MaterialID::DeepStone;
-					} else if (depth < 1.5f) {
-						material = MaterialID::Soil;
-					} else if (depth < 4.0f) {
-						material = MaterialID::Stone;
-					} else {
-						material = MaterialID::Stone;
-					}
-
-					int px = (int)(world_x * 31 + world_z * 17);
-					int pz = (int)(world_x * 37 + world_z * 19);
-
-					float sn = octave_noise_3d(world_x*0.07f, world_y*0.07f, world_z*0.07f, seed+3000, 2, 0.5f);
-					if (sn > 0.58f && world_y > 24.0f && depth > 1.5f) {
-						const uint8_t shallow[3] = { MaterialID::Coal, MaterialID::Copper, MaterialID::Clay };
-						material = shallow[((unsigned)std::abs(px)) % 3];
-					}
-
-					float mn = octave_noise_3d(world_x*0.05f, world_y*0.05f, world_z*0.05f, seed+4000, 3, 0.6f);
-					if (mn > 0.60f && world_y >= 8.0f && world_y < 32.0f && depth > 2.0f) {
-						material = (((unsigned)std::abs(px)) % 2 == 0) ? MaterialID::Iron : MaterialID::Tin;
-					}
-
-					float dn = octave_noise_3d(world_x*0.04f, world_y*0.04f, world_z*0.04f, seed+5000, 3, 0.6f);
-					if (dn > 0.63f && world_y < 16.0f) {
-						const uint8_t deep[3] = { MaterialID::Gold, MaterialID::Silver, MaterialID::Gemstone };
-						material = deep[((unsigned)std::abs(pz)) % 3];
-					}
+					material = material_for_depth(world_x, world_y, world_z, depth, seed);
 				}
 
 				int idx = x + y * chunk_size + z * chunk_size * chunk_size;

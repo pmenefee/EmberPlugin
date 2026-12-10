@@ -172,3 +172,37 @@ TEST_CASE("Voxeliser: a mesh that strays outside its chunk still affects the nei
 	CHECK(at(right, S, 5, 3, 3) == 0);
 	CHECK(at(right, S, 1, 7, 3) == 0);
 }
+
+TEST_CASE("Voxeliser: depth is the distance up to the surface that closes the solid") {
+	const int S = 16;
+	std::vector<Triangle> tris;
+	add_box(tris, { 4, 4, 4 }, { 12, 12, 12 });
+	TriangleAssembly assembly = assemble(tris, S);
+
+	std::vector<float> depth;
+	std::vector<uint8_t> d = assembly.voxelize(0, 0, 0, S, S, S, &depth);
+	REQUIRE(depth.size() == d.size());
+
+	auto depth_at = [&](int x, int y, int z) { return depth[x + y * S + z * S * S]; };
+	// Top voxel layer (y=11): the top face is ~1 unit above the sample point.
+	CHECK(depth_at(8, 11, 8) == doctest::Approx(1.0f).epsilon(0.01));
+	// Bottom voxel layer (y=4): ~8 units below the top face.
+	CHECK(depth_at(8, 4, 8) == doctest::Approx(8.0f).epsilon(0.01));
+	// Air has no depth.
+	CHECK(depth_at(8, 12, 8) == 0.0f);
+	CHECK(depth_at(0, 0, 0) == 0.0f);
+}
+
+TEST_CASE("Voxeliser: depth below a void's floor measures to the floor, across chunks") {
+	const int S = 8;
+	std::vector<Triangle> tris;
+	add_box(tris, { 0, 0, 0 }, { 24, 24, 24 });
+	add_box(tris, { 4, 4, 4 }, { 20, 20, 20 });
+	TriangleAssembly assembly = assemble(tris, S);
+
+	std::vector<float> depth;
+	assembly.voxelize(1, 0, 1, S, S, S, &depth);
+	// Rock at world y=3 sits ~1 below the void floor at y=4; at y=0 it is ~4 below.
+	CHECK(depth[4 + 3 * S + 4 * S * S] == doctest::Approx(1.0f).epsilon(0.01));
+	CHECK(depth[4 + 0 * S + 4 * S * S] == doctest::Approx(4.0f).epsilon(0.01));
+}

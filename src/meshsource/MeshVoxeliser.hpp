@@ -41,7 +41,12 @@ public:
 
 	// Binary density (0 = air, 255 = solid) for the lattice of chunk (cx, cy, cz),
 	// laid out like Chunk's density_data: index = x + y*sx + z*sx*sy.
-	std::vector<uint8_t> voxelize(int cx, int cy, int cz, int sx, int sy, int sz) const;
+	//
+	// If depth_out is given it is filled (same layout) with, for each solid point,
+	// the distance up to the surface that closes the solid it sits in (its depth
+	// below the surface, in world units); air points get 0.
+	std::vector<uint8_t> voxelize(int cx, int cy, int cz, int sx, int sy, int sz,
+			std::vector<float> *depth_out = nullptr) const;
 
 	int chunk_size() const { return chunk_size_; }
 	size_t triangle_count() const { return triangles_.size(); }

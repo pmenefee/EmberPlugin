@@ -103,13 +103,14 @@ func _initialize() -> void:
 	check(chunk_b != null and chunk_b.position.is_equal_approx(Vector3(CHUNK_SIZE, 0, 0)),
 		"chunk B is placed at its chunk coordinate")
 
-	# Authored chunks are static until deformation conversion exists.
-	var before: int = 0
+	# An edit that does not reach an authored chunk leaves it exactly as authored.
+	# (Edits that do reach it convert it: see test_mesh_source_conversion.gd.)
 	var shape_a: Shape3D = chunk_a.get_node("CollisionBody/CollisionShape").shape
-	before = hash(shape_a.get_faces())
-	terrain.call("modify_sphere", Vector3(8, 8, 8), 6.0, 0, 1)
+	var before: int = hash(shape_a.get_faces())
+	terrain.call("modify_sphere", Vector3(200, 8, 200), 6.0, 0, 1)
 	var after: int = hash(chunk_a.get_node("CollisionBody/CollisionShape").shape.get_faces())
-	check(before == after, "modify_sphere leaves an authored chunk untouched (until Conversion)")
+	check(before == after, "a distant modify_sphere leaves an authored chunk untouched")
+	check(chunk_a.call("is_mesh_chunk"), "chunk A is still a Mesh Chunk")
 
 	if failures > 0:
 		quit(1)
