@@ -1,19 +1,35 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="WorldMetadataNode" inherits="Node" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
-		Bridge node for world metadata persistence workflows.
+		GDScript bridge to PostgreSQL-backed world and chunk persistence.
 	</brief_description>
 	<description>
-		WorldMetadataNode exposes metadata persistence operations to Godot while delegating storage behavior to the world metadata service layer.
-		Use this node to configure database connection settings, inspect migration metadata, and create or load world metadata records.
+		WorldMetadataNode wraps the [code]WorldMetadataService[/code] C++ layer and provides GDScript access to all database operations: schema migrations, world record CRUD, chunk upsert/load, and player profile management.
+
+		[b]Setup:[/b] Add a WorldMetadataNode to your scene, set [member db_host], [member db_name] and [member db_user] (plus [member db_password], [member db_port] and [member db_sslmode] as needed), then call [method apply_migrations] once to initialise the schema. After that, point a [Terrain] node at this node via [member Terrain.world_metadata_node_path].
+
+		[b]Connection:[/b] The individual [code]db_*[/code] properties are assembled into a libpq keyword/value connection string internally. A connection is attempted only when [member db_host], [member db_name] and [member db_user] are all non-empty. Otherwise, and in builds compiled without libpq, the node falls back to an in-memory store that behaves like the database but is lost when the node is freed. [method ping_metadata] reports which mode is active.
+
+		[b]PostgreSQL support[/b] is a compile-time option. [method is_postgres_runtime_enabled] returns [code]false[/code] in builds compiled without libpq.
+
+		[b]Error handling:[/b] Failures are recorded rather than thrown. After a call that returns an empty [Dictionary] or an unexpected result, call [method get_last_error] for the structured error. [method apply_migrations] additionally reports [code]"success"[/code] and an [code]"error"[/code] entry holding that same error.
 	</description>
 	<tutorials>
 	</tutorials>
 	<methods>
-		<method name="ping_metadata" qualifiers="const">
-			<return type="String" />
+		<method name="apply_migrations">
+			<return type="Dictionary" />
 			<description>
-				Smoke test method returning the metadata service status string.
+				Applies all known pending schema migrations in order and returns a result [Dictionary] with keys:
+				[codeblock]
+				{
+				    "success": bool,
+				    "applied": PackedStringArray,  # migration filenames that ran (on success)
+				    "pending_count_before": int,   # migrations pending when the call started (on success)
+				    "error": Dictionary            # same shape as get_last_error() (on failure)
+				}
+				[/codeblock]
+				Safe to call every startup — already-applied migrations are skipped.
 			</description>
 		</method>
 		<method name="create_world">
@@ -23,44 +39,87 @@
 			<param index="2" name="height_chunks" type="int" />
 			<param index="3" name="depth_chunks" type="int" />
 			<description>
-				Creates a world metadata record and returns it as a dictionary.
-			</description>
-		</method>
-		<method name="get_bootstrap_schema_sql" qualifiers="const">
-			<return type="String" />
-			<description>
-				Returns the bootstrap SQL used for the initial Postgres schema setup.
-			</description>
-		</method>
-		<method name="get_known_migrations" qualifiers="const">
-			<return type="PackedStringArray" />
-			<description>
-				Returns known migration filenames tracked by the metadata service.
+				Creates a new world record in the database and returns it as a [Dictionary] containing [code]"id"[/code] (UUID string), [code]"seed"[/code], [code]"width_chunks"[/code], [code]"height_chunks"[/code], [code]"depth_chunks"[/code], and (when stored in Postgres) [code]"created_at"[/code]. Store the returned [code]"id"[/code] and assign it to [member Terrain.world_id] to link terrain generation to this record.
 			</description>
 		</method>
 		<method name="get_applied_migrations" qualifiers="const">
 			<return type="PackedStringArray" />
 			<description>
-				Returns migration filenames currently recorded in [code]schema_migrations[/code].
+				Returns the filenames of all migrations currently recorded in the [code]schema_migrations[/code] table. Use this together with [method get_pending_migrations] to inspect migration state without running anything.
 			</description>
 		</method>
-		<method name="apply_migrations">
+		<method name="get_bootstrap_schema_sql" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns the bootstrap SQL string used to create the initial Postgres schema. Useful for inspecting the expected database structure or seeding a schema manually.
+			</description>
+		</method>
+		<method name="get_chunk" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="world_id" type="String" />
+			<param index="1" name="cx" type="int" />
+			<param index="2" name="cy" type="int" />
+			<param index="3" name="cz" type="int" />
+			<param index="4" name="lod" type="int" />
+			<description>
+				Loads the chunk record for the given world and grid coordinates. Returns a [Dictionary] with [code]"world_id"[/code], [code]"cx"[/code], [code]"cy"[/code], [code]"cz"[/code], [code]"lod"[/code], [code]"density_data"[/code] and [code]"material_data"[/code] ([PackedByteArray] values), and [code]"modified_at"[/code] on success, or an empty [Dictionary] when the chunk does not exist in the database (indicating it should be generated procedurally).
+			</description>
+		</method>
+		<method name="get_known_migrations" qualifiers="const">
+			<return type="PackedStringArray" />
+			<description>
+				Returns all migration filenames built into this version of the extension. Diff this against [method get_applied_migrations] to determine what would run on the next [method apply_migrations] call.
+			</description>
+		</method>
+		<method name="get_last_error" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Applies pending known migrations and returns a result dictionary containing [code]success[/code], [code]applied[/code], and optional error data.
+				Returns the most recent structured error from the metadata service as a [Dictionary] with [code]"code"[/code] (a String such as [code]"db_connect_failed"[/code] or [code]"missing_connection_string"[/code]) and [code]"message"[/code] (String) keys, plus a [code]"detail"[/code] String (for example the libpq error text) when one is available. Returns an empty dictionary when the last call succeeded; each call clears the previous error.
+			</description>
+		</method>
+		<method name="get_pending_migrations" qualifiers="const">
+			<return type="PackedStringArray" />
+			<param index="0" name="applied_migrations" type="PackedStringArray" />
+			<description>
+				Returns the subset of [method get_known_migrations] that are not present in [param applied_migrations]. Pass the result of [method get_applied_migrations] to compute what [method apply_migrations] would run.
+			</description>
+		</method>
+		<method name="get_upsert_chunk_sql" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns the parameterised SQL string used internally for chunk upsert operations. Useful for debugging or executing the same query from an external tool.
 			</description>
 		</method>
 		<method name="get_world" qualifiers="const">
 			<return type="Dictionary" />
 			<param index="0" name="world_id" type="String" />
 			<description>
-				Looks up a world metadata record by world ID.
+				Loads a world record by its UUID string. Returns a [Dictionary] containing the world's [code]"id"[/code], [code]"seed"[/code], dimension fields and [code]"created_at"[/code] on success, or an empty [Dictionary] when no matching record exists.
+			</description>
+		</method>
+		<method name="is_postgres_runtime_enabled" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when this build of the extension was compiled with libpq support. This is a build-time property only: it does not mean the [code]db_*[/code] properties are set or that the database is reachable. Check [method get_last_error] after a call to detect connection problems.
+			</description>
+		</method>
+		<method name="list_chunks_for_world" qualifiers="const">
+			<return type="Array" />
+			<param index="0" name="world_id" type="String" />
+			<description>
+				Returns an [Array] of [Dictionary] records for every chunk currently stored under [param world_id]. Each entry has the same keys as the result of [method get_chunk].
 			</description>
 		</method>
 		<method name="list_world_ids" qualifiers="const">
 			<return type="PackedStringArray" />
 			<description>
-				Lists all known world IDs currently tracked by the metadata service.
+				Returns the UUID strings of all world records in the database. Use this to populate a world-selection UI or to verify that [method create_world] succeeded.
+			</description>
+		</method>
+		<method name="ping_metadata" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns a status string from the metadata service: [code]"World metadata service phase 3 (postgres runtime enabled)"[/code] in builds with libpq, or [code]"World metadata service phase 3 (in-memory fallback)"[/code] otherwise. Use this to confirm the GDExtension loaded and which backend this build uses. It does not open a connection.
 			</description>
 		</method>
 		<method name="upsert_chunk">
@@ -73,63 +132,35 @@
 			<param index="5" name="density_data" type="PackedByteArray" />
 			<param index="6" name="material_data" type="PackedByteArray" />
 			<description>
-				Creates or updates a chunk record identified by world ID and chunk coordinates.
-			</description>
-		</method>
-		<method name="get_chunk" qualifiers="const">
-			<return type="Dictionary" />
-			<param index="0" name="world_id" type="String" />
-			<param index="1" name="cx" type="int" />
-			<param index="2" name="cy" type="int" />
-			<param index="3" name="cz" type="int" />
-			<param index="4" name="lod" type="int" />
-			<description>
-				Returns the chunk record for a world/chunk key, or an empty dictionary when missing.
-			</description>
-		</method>
-		<method name="list_chunks_for_world" qualifiers="const">
-			<return type="Array" />
-			<param index="0" name="world_id" type="String" />
-			<description>
-				Lists all chunk records currently associated with a world ID.
-			</description>
-		</method>
-		<method name="get_pending_migrations" qualifiers="const">
-			<return type="PackedStringArray" />
-			<param index="0" name="applied_migrations" type="PackedStringArray" />
-			<description>
-				Computes known migrations that are not yet applied.
-			</description>
-		</method>
-		<method name="get_upsert_chunk_sql" qualifiers="const">
-			<return type="String" />
-			<description>
-				Returns parameterized SQL for chunk upsert behavior in Postgres.
-			</description>
-		</method>
-		<method name="is_postgres_runtime_enabled" qualifiers="const">
-			<return type="bool" />
-			<description>
-				Returns [code]true[/code] when the extension was built with libpq runtime support.
-			</description>
-		</method>
-		<method name="get_last_error" qualifiers="const">
-			<return type="Dictionary" />
-			<description>
-				Returns the last structured metadata service error dictionary.
+				Inserts or updates the chunk record identified by [param world_id] and grid coordinates. [param density_data] and [param material_data] should each have length [code]chunk_size^3[/code] (e.g. 4096 bytes for the default 16³ chunk); the length is not validated here. Returns the stored record as a [Dictionary] with the same keys as [method get_chunk], or an empty [Dictionary] on failure (see [method get_last_error]).
 			</description>
 		</method>
 		<method name="upsert_player_profile">
 			<return type="Dictionary" />
 			<param index="0" name="player_name" type="String" />
 			<description>
-				Creates or updates a player profile record by player name.
+				Creates or updates a player profile record keyed by [param player_name]. Returns a [Dictionary] with [code]"player_id"[/code] (a generated UUID on first creation), [code]"player_name"[/code], [code]"created_at"[/code] and [code]"updated_at"[/code].
 			</description>
 		</method>
 	</methods>
 	<members>
-		<member name="db_postgres_connection_string" type="String" setter="set_postgres_connection_string" getter="get_postgres_connection_string" default="&quot;&quot;">
-			Connection string used by Postgres-backed metadata persistence workflows.
+		<member name="db_host" type="String" setter="set_db_host" getter="get_db_host" default="&quot;localhost&quot;">
+			Hostname or IP address of the PostgreSQL server. Must be non-empty for a connection to be attempted.
+		</member>
+		<member name="db_name" type="String" setter="set_db_name" getter="get_db_name" default="&quot;&quot;">
+			Name of the database to connect to. Must be non-empty for a connection to be attempted.
+		</member>
+		<member name="db_password" type="String" setter="set_db_password" getter="get_db_password" default="&quot;&quot;">
+			Password for [member db_user]. Stored in the scene file when set in the Inspector, so prefer setting it from a script (for example from an environment variable) for anything you commit.
+		</member>
+		<member name="db_port" type="String" setter="set_db_port" getter="get_db_port" default="&quot;5432&quot;">
+			TCP port of the PostgreSQL server.
+		</member>
+		<member name="db_sslmode" type="String" setter="set_db_sslmode" getter="get_db_sslmode" default="&quot;disable&quot;">
+			libpq SSL mode: [code]disable[/code], [code]require[/code] or [code]verify-full[/code].
+		</member>
+		<member name="db_user" type="String" setter="set_db_user" getter="get_db_user" default="&quot;&quot;">
+			Database role to connect as. Must be non-empty for a connection to be attempted.
 		</member>
 	</members>
 </class>
