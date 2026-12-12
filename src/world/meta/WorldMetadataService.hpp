@@ -13,8 +13,22 @@ namespace ember::world::meta {
 class WorldMetadataService {
 public:
 	godot::String describe() const;
-	void set_postgres_connection_string(const godot::String &p_connection_string);
-	godot::String get_postgres_connection_string() const;
+
+	// Individual connection parameters (assembled into a libpq keyword-value
+	// string internally; avoids exposing a single opaque connection URL).
+	void set_db_host(const godot::String &p_host);
+	godot::String get_db_host() const;
+	void set_db_port(const godot::String &p_port);
+	godot::String get_db_port() const;
+	void set_db_name(const godot::String &p_name);
+	godot::String get_db_name() const;
+	void set_db_user(const godot::String &p_user);
+	godot::String get_db_user() const;
+	void set_db_password(const godot::String &p_password);
+	godot::String get_db_password() const;
+	void set_db_sslmode(const godot::String &p_sslmode);
+	godot::String get_db_sslmode() const;
+
 	bool is_postgres_runtime_enabled() const;
 	godot::Dictionary get_last_error() const;
 	godot::PackedStringArray get_known_migrations() const;
@@ -37,8 +51,19 @@ private:
 	bool matches_chunk_key(const godot::Dictionary &p_chunk, const godot::String &p_world_id, int32_t p_cx, int32_t p_cy, int32_t p_cz, int32_t p_lod) const;
 	godot::String make_local_uuid();
 
+	// Returns true when enough params are set to attempt a connection.
+	bool has_connection_params() const;
+	// Assembles a libpq keyword=value connection string from the individual params.
+	godot::String build_connection_string() const;
+
+	godot::String db_host     = "localhost";
+	godot::String db_port     = "5432";
+	godot::String db_name;
+	godot::String db_user;
+	godot::String db_password;
+	godot::String db_sslmode  = "disable";
+
 	int64_t next_uuid_counter = 1;
-	godot::String postgres_connection_string;
 	mutable godot::Dictionary last_error;
 	godot::Array player_profiles;
 	godot::Array worlds;

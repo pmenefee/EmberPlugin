@@ -21,8 +21,18 @@ private:
 
 public:
 	::godot::String ping_metadata() const;
-	void set_postgres_connection_string(const ::godot::String &p_connection_string);
-	::godot::String get_postgres_connection_string() const;
+	void set_db_host(const ::godot::String &p_host);
+	::godot::String get_db_host() const;
+	void set_db_port(const ::godot::String &p_port);
+	::godot::String get_db_port() const;
+	void set_db_name(const ::godot::String &p_name);
+	::godot::String get_db_name() const;
+	void set_db_user(const ::godot::String &p_user);
+	::godot::String get_db_user() const;
+	void set_db_password(const ::godot::String &p_password);
+	::godot::String get_db_password() const;
+	void set_db_sslmode(const ::godot::String &p_sslmode);
+	::godot::String get_db_sslmode() const;
 	bool is_postgres_runtime_enabled() const;
 	::godot::Dictionary get_last_error() const;
 	::godot::PackedStringArray get_known_migrations() const;

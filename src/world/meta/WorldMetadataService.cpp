@@ -139,12 +139,40 @@ godot::String WorldMetadataService::describe() const {
 	return "World metadata service phase 3 (in-memory fallback)";
 }
 
-void WorldMetadataService::set_postgres_connection_string(const godot::String &p_connection_string) {
-	postgres_connection_string = p_connection_string;
+void WorldMetadataService::set_db_host(const godot::String &p_host)         { db_host     = p_host; }
+godot::String WorldMetadataService::get_db_host() const                      { return db_host; }
+void WorldMetadataService::set_db_port(const godot::String &p_port)         { db_port     = p_port; }
+godot::String WorldMetadataService::get_db_port() const                      { return db_port; }
+void WorldMetadataService::set_db_name(const godot::String &p_name)         { db_name     = p_name; }
+godot::String WorldMetadataService::get_db_name() const                      { return db_name; }
+void WorldMetadataService::set_db_user(const godot::String &p_user)         { db_user     = p_user; }
+godot::String WorldMetadataService::get_db_user() const                      { return db_user; }
+void WorldMetadataService::set_db_password(const godot::String &p_password) { db_password = p_password; }
+godot::String WorldMetadataService::get_db_password() const                  { return db_password; }
+void WorldMetadataService::set_db_sslmode(const godot::String &p_sslmode)   { db_sslmode  = p_sslmode; }
+godot::String WorldMetadataService::get_db_sslmode() const                   { return db_sslmode; }
+
+bool WorldMetadataService::has_connection_params() const {
+	return !db_host.is_empty() && !db_name.is_empty() && !db_user.is_empty();
 }
 
-godot::String WorldMetadataService::get_postgres_connection_string() const {
-	return postgres_connection_string;
+godot::String WorldMetadataService::build_connection_string() const {
+	// libpq keyword=value format; single-quote each value and escape ' and \.
+	auto escape = [](const godot::String &s) -> godot::String {
+		godot::String r = "'";
+		for (int i = 0; i < s.length(); ++i) {
+			char32_t c = s[i];
+			if (c == '\'' || c == '\\') r += "\\";
+			r += s.substr(i, 1);
+		}
+		return r + "'";
+	};
+	return godot::String("host=")    + escape(db_host)
+	     + " port="                  + escape(db_port)
+	     + " dbname="                + escape(db_name)
+	     + " user="                  + escape(db_user)
+	     + " password="              + escape(db_password)
+	     + " sslmode="               + escape(db_sslmode);
 }
 
 bool WorldMetadataService::is_postgres_runtime_enabled() const {
@@ -176,6 +204,7 @@ godot::PackedStringArray WorldMetadataService::get_known_migrations() const {
 	godot::PackedStringArray migrations;
 	migrations.push_back("0001_initial_schema.sql");
 	migrations.push_back("0002_chunks_modified_at_index.sql");
+	migrations.push_back("0003_resource_nodes.sql");
 	return migrations;
 }
 
@@ -183,12 +212,12 @@ godot::PackedStringArray WorldMetadataService::get_applied_migrations() const {
 	clear_error();
 
 #ifdef EMBER_HAS_LIBPQ
-	if (postgres_connection_string.is_empty()) {
-		set_error("missing_connection_string", "Set db_postgres_connection_string before querying applied migrations.");
+	if (!has_connection_params()) {
+		set_error("missing_connection_string", "Set db_host, db_name, db_user before querying applied migrations.");
 		return godot::PackedStringArray();
 	}
 
-	PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 	if (PQstatus(conn) != CONNECTION_OK) {
 		set_error("db_connect_failed", "Failed to connect to Postgres.", _from_utf8(PQerrorMessage(conn)));
 		PQfinish(conn);
@@ -237,15 +266,15 @@ godot::Dictionary WorldMetadataService::apply_migrations() {
 	godot::Dictionary result;
 	clear_error();
 
-	if (postgres_connection_string.is_empty()) {
-		set_error("missing_connection_string", "Set db_postgres_connection_string before applying migrations.");
+	if (!has_connection_params()) {
+		set_error("missing_connection_string", "Set db_host, db_name, db_user before applying migrations.");
 		result.set("success", false);
 		result.set("error", get_last_error());
 		return result;
 	}
 
 #ifdef EMBER_HAS_LIBPQ
-	PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 	if (PQstatus(conn) != CONNECTION_OK) {
 		set_error("db_connect_failed", "Failed to connect to Postgres.", _from_utf8(PQerrorMessage(conn)));
 		result.set("success", false);
@@ -413,8 +442,8 @@ godot::Dictionary WorldMetadataService::upsert_player_profile(const godot::Strin
 	clear_error();
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
 			const std::string player_name_utf8 = _to_utf8(p_player_name);
 			const char *params[1] = { player_name_utf8.c_str() };
@@ -473,31 +502,30 @@ godot::Dictionary WorldMetadataService::upsert_player_profile(const godot::Strin
 
 godot::Dictionary WorldMetadataService::create_world(int64_t p_seed, int32_t p_width_chunks, int32_t p_height_chunks, int32_t p_depth_chunks) {
 	clear_error();
-	const godot::String world_id = make_local_uuid();
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
-			const std::string world_id_utf8 = _to_utf8(world_id);
 			const std::string seed_utf8 = std::to_string(static_cast<long long>(p_seed));
 			const std::string width_utf8 = std::to_string(p_width_chunks);
 			const std::string height_utf8 = std::to_string(p_height_chunks);
 			const std::string depth_utf8 = std::to_string(p_depth_chunks);
-			const char *params[5] = {
-				world_id_utf8.c_str(),
+			const char *params[4] = {
 				seed_utf8.c_str(),
 				width_utf8.c_str(),
 				height_utf8.c_str(),
 				depth_utf8.c_str(),
 			};
 
+			// Let Postgres generate the UUID so every world gets a unique,
+			// stable ID even across game restarts.
 			PGresult *res = PQexecParams(
 				conn,
 				"INSERT INTO public.worlds (id, seed, width_chunks, height_chunks, depth_chunks) "
-				"VALUES ($1::uuid, $2::bigint, $3::int4, $4::int4, $5::int4) "
+				"VALUES (gen_random_uuid(), $1::bigint, $2::int4, $3::int4, $4::int4) "
 				"RETURNING id::text, seed::bigint::text, width_chunks::text, height_chunks::text, depth_chunks::text, created_at::text;",
-				5,
+				4,
 				nullptr,
 				params,
 				nullptr,
@@ -523,6 +551,7 @@ godot::Dictionary WorldMetadataService::create_world(int64_t p_seed, int32_t p_w
 	}
 #endif
 
+	const godot::String world_id = make_local_uuid();
 	godot::Dictionary world;
 	world.set("id", world_id);
 	world.set("seed", p_seed);
@@ -539,8 +568,8 @@ godot::Dictionary WorldMetadataService::get_world(const godot::String &p_world_i
 	clear_error();
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
 			const std::string world_id_utf8 = _to_utf8(p_world_id);
 			const char *params[1] = { world_id_utf8.c_str() };
@@ -595,8 +624,8 @@ godot::PackedStringArray WorldMetadataService::list_world_ids() const {
 	godot::PackedStringArray world_ids;
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
 			PGresult *res = PQexec(conn, "SELECT id::text FROM public.worlds ORDER BY created_at ASC;");
 			if (_is_query_ok(PQresultStatus(res))) {
@@ -633,8 +662,8 @@ godot::Dictionary WorldMetadataService::upsert_chunk(const godot::String &p_worl
 	clear_error();
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
 			const std::string world_id_utf8 = _to_utf8(p_world_id);
 			const std::string cx_utf8 = std::to_string(p_cx);
@@ -713,8 +742,8 @@ godot::Dictionary WorldMetadataService::get_chunk(const godot::String &p_world_i
 	clear_error();
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
 			const std::string world_id_utf8 = _to_utf8(p_world_id);
 			const std::string cx_utf8 = std::to_string(p_cx);
@@ -781,8 +810,8 @@ godot::Array WorldMetadataService::list_chunks_for_world(const godot::String &p_
 	godot::Array world_chunks;
 
 #ifdef EMBER_HAS_LIBPQ
-	if (!postgres_connection_string.is_empty()) {
-		PGconn *conn = PQconnectdb(_to_utf8(postgres_connection_string).c_str());
+	if (has_connection_params()) {
+		PGconn *conn = PQconnectdb(_to_utf8(build_connection_string()).c_str());
 		if (PQstatus(conn) == CONNECTION_OK) {
 			const std::string world_id_utf8 = _to_utf8(p_world_id);
 			const char *params[1] = { world_id_utf8.c_str() };
