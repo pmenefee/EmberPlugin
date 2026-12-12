@@ -43,7 +43,15 @@ def run_tests(executable: str, doctest_args: List[str]) -> int:
     print("\nRunning native tests:")
     print(" ".join(command))
 
-    result = subprocess.run(command)
+    # The test binary is built with MSYS2 ucrt64 g++ (see tests/SConstruct).
+    # Put that toolchain first on PATH so its runtime DLLs (libstdc++-6.dll)
+    # win over older copies, e.g. Git's mingw64, which cause 0xC0000139.
+    env = os.environ.copy()
+    msys_bin_dir = r"C:\msys64\ucrt64\bin"
+    if os.name == "nt" and os.path.isdir(msys_bin_dir):
+        env["PATH"] = msys_bin_dir + os.pathsep + env.get("PATH", "")
+
+    result = subprocess.run(command, env=env)
     return result.returncode
 
 
