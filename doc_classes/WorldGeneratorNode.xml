@@ -1,21 +1,16 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="WorldGeneratorNode" inherits="Node" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
-		Bridge node for procedural world generation workflows.
+		GDScript bridge to the world generation service layer.
 	</brief_description>
 	<description>
-		WorldGeneratorNode exposes generation-side service behavior to Godot.
-		Use it to request chunk preview data while terrain generation architecture is expanded.
+		WorldGeneratorNode exposes the [code]WorldGeneratorService[/code] C++ layer to GDScript. Use it to request deterministic chunk preview payloads for pipeline testing or editor tooling without instantiating a full [Terrain] node.
+
+		For runtime terrain generation, prefer adding a [Terrain] node directly — it manages its own async generation internally. WorldGeneratorNode is most useful for offline or editor-side tasks: previewing how a given seed and LOD will look, stress-testing the generation pipeline, or pre-baking chunk data.
 	</description>
 	<tutorials>
 	</tutorials>
 	<methods>
-		<method name="ping_generator" qualifiers="const">
-			<return type="String" />
-			<description>
-				Smoke test method returning the generator service status string.
-			</description>
-		</method>
 		<method name="generate_chunk_preview" qualifiers="const">
 			<return type="Dictionary" />
 			<param index="0" name="world_id" type="String" />
@@ -24,7 +19,13 @@
 			<param index="3" name="cz" type="int" />
 			<param index="4" name="lod" type="int" />
 			<description>
-				Builds deterministic chunk preview payload data for pipeline smoke testing.
+				Runs the procedural generation pipeline for the chunk at grid coordinates ([param cx], [param cy], [param cz]) at the given [param lod] level (0–3) and returns a preview payload [Dictionary]. The result contains [code]density_data[/code] and [code]material_data[/code] as [PackedByteArray] values suitable for assigning to a standalone [Chunk] node. The call is deterministic: the same inputs always produce the same output.
+			</description>
+		</method>
+		<method name="ping_generator" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns a status string from the generator service (e.g. [code]"WorldGeneratorService: ok"[/code]). Use this to confirm the GDExtension loaded correctly before making generation calls.
 			</description>
 		</method>
 	</methods>

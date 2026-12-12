@@ -1,3 +1,9 @@
+# Ember Plugin
+
+A C++ GDExtension for Godot 4 that generates procedurally generated, streaming, voxel-based terrain. Voxel data is generated with 3D Perlin noise, meshed via the Transvoxel algorithm, supports runtime deformation (digging/building), and can optionally persist worlds/chunks to PostgreSQL.
+
+This project doubles as a personal C++ learning exercise — the notes below capture the conventions used throughout the codebase for exposing C++ classes to Godot. For a full breakdown of the architecture, systems, and build tooling, see [docs/](docs/README.md).
+
 ## Rules
 1. Always Add #pragma once as the first line header file.
 2. C++ loves semi coolons and the end of code statements
