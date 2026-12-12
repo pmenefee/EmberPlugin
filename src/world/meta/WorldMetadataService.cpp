@@ -93,7 +93,9 @@ godot::PackedByteArray _decode_hex(const godot::String &p_hex) {
 
 godot::String _encode_hex(const godot::PackedByteArray &p_data) {
 	std::ostringstream out;
-	out << "\\\\x";
+	// Single backslash: bytea hex input format. Two would be read as an escaped backslash
+	// and store the literal text "\x<hex>" instead of the raw bytes.
+	out << "\\x";
 	for (int i = 0; i < p_data.size(); ++i) {
 		char buf[3] = {};
 		std::snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned int>(p_data[i]));
